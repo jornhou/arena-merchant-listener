@@ -30,7 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # 这一版不再每次启动把整个程序解压到 %TEMP%，杀软误报和"首次十几秒没窗口"都没了。
 
 APP_NAME = "战地行商 · 听声辨物"
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 APP_ID = "arena-merchant-listener"
 
 
@@ -276,10 +276,14 @@ class Capture:
         PortAudio 直接判 -9996 Invalid device；还有蓝牙/USB 耳机只吃 44100。
         """
         chs = []
-        for c in (min(2, int(self.dev.get("maxInputChannels") or 0)), 2, 1):
+        native = int(self.dev.get("maxInputChannels") or 0)
+        # 7.1 耳机（如 iKF-V11 Pro）回环报 8 声道，只按 2ch 开会被驱动判 -9996，
+        # 所以先按原生声道开，再依次降到 4 / 2 / 1。
+        for c in (native if 1 <= native <= 16 else 0, 4, 2, 1):
             c = int(c or 0)
-            if c >= 1 and c not in chs:
+            if c >= 1 and c not in chs and (native <= 0 or c <= native):
                 chs.append(c)
+        self.tried = []          # 诊断/日志里要知道试过哪些组合
         rates = []
         for r in (int(self.rate or 0), 48000, 44100, 16000):
             if r >= 8000 and r not in rates:
@@ -297,9 +301,11 @@ class Capture:
                         frames_per_buffer=2048,
                     )
                     self.rate, self.ch = r, c
+                    self.tried.append("%dch@%d OK" % (c, r))
                     return True
                 except Exception as e:
                     last = e
+                    self.tried.append("%dch@%d %s" % (c, r, str(e)[:48]))
                     try:
                         if getattr(self, "stream", None) is not None:
                             self.stream.close()
@@ -367,14 +373,23 @@ class Capture:
             if out is None:
                 return
             st = None
+            keep_ch = 2
+            o_native = int(out.get("maxOutputChannels") or 0)
             for r in (self.rate, 48000, 44100):
-                try:
-                    st = self.pa.open(format=self.p.paFloat32, channels=2, rate=r,
-                                      output=True, output_device_index=out["index"],
-                                      frames_per_buffer=1024)
+                for c in (o_native if 1 <= o_native <= 16 else 0, 2, 1):
+                    c = int(c or 0)
+                    if c < 1:
+                        continue
+                    try:
+                        st = self.pa.open(format=self.p.paFloat32, channels=c, rate=r,
+                                          output=True, output_device_index=out["index"],
+                                          frames_per_buffer=1024)
+                        keep_ch = c
+                        break
+                    except Exception:
+                        st = None
+                if st is not None:
                     break
-                except Exception:
-                    st = None
             if st is None:
                 self.keep = None
                 return
@@ -384,7 +399,7 @@ class Capture:
         self.keep = st
         self.keep_alive = True
         # 静音保活：让回环一直有数据流，否则设备一空闲 read 会卡住
-        keep_sig = np.zeros(1024 * 2, dtype=np.float32).tobytes()
+        keep_sig = np.zeros(1024 * int(keep_ch), dtype=np.float32).tobytes()
 
         def feed():
             while getattr(self, "keep_alive", False):
@@ -496,6 +511,7 @@ class AutoCapture:
     def __init__(self, device_name=None):
         self.cap = None
         self.errs = []
+        self.fallback_from = None      # 兜底成功时记下"本来想用但打不开"的那台
         if not self._open(device_name, self.errs) and not self._open_any(self.errs):
             detail = "；".join("%s：%s" % (n, e) for n, e in self.errs[:3]) or "没有任何设备能开流"
             raise DeviceOpenError("回环录制设备", detail)
@@ -562,6 +578,8 @@ class AutoCapture:
             try:
                 self.cap = Capture(dev=d)
                 print("自动改用回环设备：%s" % d["name"], flush=True)
+                if errs:
+                    self.fallback_from = errs[0][0]
                 return True
             except Exception as e:
                 errs.append((d.get("name") or "?", str(e)))
@@ -1420,6 +1438,47 @@ def write_diag():
                 a("系统默认输出对应回环：" + pa.get_default_wasapi_loopback()["name"])
             except Exception as e:
                 a("取不到系统默认回环：%r" % (e,))
+            a("")
+            a("—— 开流测试（只试一下马上关，不占用设备）——")
+            try:                     # 用独立的 PyAudio，别动正在跑的实例
+                probe = pyaudio.PyAudio()
+            except Exception:
+                probe = None
+            if probe is not None:
+                try:
+                    for d in probe.get_loopback_device_info_generator():
+                        native = int(d.get("maxInputChannels") or 0)
+                        chs = []
+                        for c in (native if 1 <= native <= 16 else 0, 4, 2, 1):
+                            c = int(c or 0)
+                            if c >= 1 and c not in chs and (native <= 0 or c <= native):
+                                chs.append(c)
+                        rates = []
+                        for r in (int(d.get("defaultSampleRate") or 0), 48000):
+                            if r >= 8000 and r not in rates:
+                                rates.append(r)
+                        res = []
+                        for r in rates:
+                            for c in chs:
+                                try:
+                                    st = probe.open(format=pyaudio.paFloat32, channels=c,
+                                                    rate=r, input=True,
+                                                    input_device_index=d["index"],
+                                                    frames_per_buffer=1024)
+                                    st.close()
+                                    res.append("%dch@%d OK" % (c, r))
+                                except Exception as e:
+                                    msg = "-9996 无效设备" if "-9996" in str(e) else str(e)[:50]
+                                    res.append("%dch@%d 失败(%s)" % (c, r, msg))
+                        a("  [%d] %s（原生 %dch）：%s" % (
+                            d["index"], d["name"], native, " / ".join(res)))
+                except Exception as e:
+                    a("开流测试出错：%r" % (e,))
+                finally:
+                    try:
+                        probe.terminate()
+                    except Exception:
+                        pass
         finally:
             try:
                 pa.terminate()
@@ -1603,6 +1662,9 @@ def main():
     cap0 = Capture(DEVICE) if DEVICE else AutoCapture()      # 主线程开流
     _mark("采集流就绪")
     ov.set_dev(cap0.dev["name"])
+    if getattr(cap0, "fallback_from", None):
+        ov.set_tip("提醒：%s 打不开，已自动改用 %s（想换回来点右上角「设备」）" % (
+            cap0.fallback_from, cap0.dev["name"]))
     th = threading.Thread(target=listen, args=(refs, ov), kwargs={"cap": cap0}, daemon=True)
     th.start()
     ov.run()
