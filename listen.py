@@ -30,7 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # 这一版不再每次启动把整个程序解压到 %TEMP%，杀软误报和"首次十几秒没窗口"都没了。
 
 APP_NAME = "战地行商 · 听声辨物"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 APP_ID = "arena-merchant-listener"
 
 
@@ -230,6 +230,15 @@ def match(refs, win):
 
 
 # ---------------------------------------------------------------- 采集
+class DeviceOpenError(RuntimeError):
+    """设备列得出来、但系统不给开流（PortAudio -9996 Invalid device 之类）。"""
+
+    def __init__(self, name, detail=""):
+        self.name = name
+        self.detail = detail or ""
+        RuntimeError.__init__(self, "%s 打不开：%s" % (self.name, self.detail))
+
+
 class Capture:
     def __init__(self, device_name=None, dev=None, pa=None):
         import pyaudiowpatch as pyaudio
@@ -244,19 +253,61 @@ class Capture:
         self.t_start = time.time()  # 用来核对"读到哪了"和真实时间差多少
         self.noise = 0.004
         self.last_t = time.time()
-        self.stream = self.pa.open(
-            format=pyaudio.paFloat32,
-            channels=min(2, int(self.dev["maxInputChannels"])),
-            rate=self.rate,
-            input=True,
-            input_device_index=self.dev["index"],
-            frames_per_buffer=2048,
-        )
+        self.ch = 1
+        try:
+            self._open_stream(pyaudio)
+        except DeviceOpenError:
+            if self.own_pa:
+                try:
+                    self.pa.terminate()
+                except Exception:
+                    pass
+            raise
         # 关键：给同一个扬声器喂静音，让回环一直有数据流，否则设备一空闲 read 就永久卡住
         self._keepalive()
         self.silent_since = time.time()
         self.alive = True
         threading.Thread(target=self._pump, daemon=True).start()
+
+    def _open_stream(self, pyaudio):
+        """开采集流：参数不合就换一组再试。
+
+        真机上见过两种：回环端点 maxInputChannels 报 0，channels 就成 0，
+        PortAudio 直接判 -9996 Invalid device；还有蓝牙/USB 耳机只吃 44100。
+        """
+        chs = []
+        for c in (min(2, int(self.dev.get("maxInputChannels") or 0)), 2, 1):
+            c = int(c or 0)
+            if c >= 1 and c not in chs:
+                chs.append(c)
+        rates = []
+        for r in (int(self.rate or 0), 48000, 44100, 16000):
+            if r >= 8000 and r not in rates:
+                rates.append(r)
+        last = None
+        for r in rates:
+            for c in chs:
+                try:
+                    self.stream = self.pa.open(
+                        format=pyaudio.paFloat32,
+                        channels=c,
+                        rate=r,
+                        input=True,
+                        input_device_index=self.dev["index"],
+                        frames_per_buffer=2048,
+                    )
+                    self.rate, self.ch = r, c
+                    return True
+                except Exception as e:
+                    last = e
+                    try:
+                        if getattr(self, "stream", None) is not None:
+                            self.stream.close()
+                    except Exception:
+                        pass
+                    self.stream = None
+        self.stream = None
+        raise DeviceOpenError(self.dev.get("name") or "音频设备", "%s" % (last,))
 
     def _reopen(self):
         """设备闲置太久后，老的回环句柄就听不到新声音了，只能重开一次。"""
@@ -267,14 +318,7 @@ class Capture:
             pass
         for _ in range(6):
             try:
-                self.stream = self.pa.open(
-                    format=self.p.paFloat32,
-                    channels=min(2, int(self.dev["maxInputChannels"])),
-                    rate=self.rate,
-                    input=True,
-                    input_device_index=self.dev["index"],
-                    frames_per_buffer=2048,
-                )
+                self._open_stream(self.p)
                 self.silent_since = time.time()
                 if os.environ.get("ZD_DEBUG"):
                     print("  (重开采集流成功)", flush=True)
@@ -288,7 +332,7 @@ class Capture:
 
     def _pump(self):
         """后台按设备的真实节奏连续读，保证音频不断、不丢、不落后。"""
-        ch = min(2, int(self.dev["maxInputChannels"]))
+        ch = getattr(self, "ch", 1) or 1
         while getattr(self, "alive", False):
             # 一直没声音超过 1.5 秒：把流重开一下，老句柄会开始只吐静音
             # 只在长时间（20 秒以上）全程无声音时才重开，避免打断正常拾取
@@ -322,9 +366,18 @@ class Capture:
                     break
             if out is None:
                 return
-            st = self.pa.open(format=self.p.paFloat32, channels=2, rate=self.rate,
-                              output=True, output_device_index=out["index"],
-                              frames_per_buffer=1024)
+            st = None
+            for r in (self.rate, 48000, 44100):
+                try:
+                    st = self.pa.open(format=self.p.paFloat32, channels=2, rate=r,
+                                      output=True, output_device_index=out["index"],
+                                      frames_per_buffer=1024)
+                    break
+                except Exception:
+                    st = None
+            if st is None:
+                self.keep = None
+                return
         except Exception:
             self.keep = None
             return
@@ -352,16 +405,41 @@ class Capture:
                     return d
             print("没找到含「%s」的设备，改用默认输出对应的回环。" % want)
         try:
-            return self.pa.get_default_wasapi_loopback()
+            dflt = self.pa.get_default_wasapi_loopback()
+            if "index" not in dflt:
+                raise KeyError("index")
+            return dflt
+        except Exception as e:
+            print("取默认回环失败（%s），改按名字对一台…" % e, flush=True)
+        out_name = self._wasapi_default_out_name()
+        if out_name:
+            base = out_name.replace(" [Loopback]", "").strip()
+            for d in cands:
+                if d["name"].replace(" [Loopback]", "").strip() == base or base in d["name"]:
+                    return d
+        return cands[0]
+
+    def _wasapi_default_out_name(self):
+        """老版 PyAudioWPatch 没有 paWASAPI，用 host api type==13 取 WASAPI 默认输出。"""
+        try:
+            for i in range(self.pa.get_host_api_count()):
+                info = self.pa.get_host_api_info_by_index(i)
+                if int(info.get("type", -1)) == 13:       # 13 = WASAPI
+                    idx = int(info.get("defaultOutputDevice", -1))
+                    if idx >= 0:
+                        return self.pa.get_device_info_by_index(idx)["name"]
         except Exception:
-            d = self.pa.get_device_info_by_index(
-                self.p.get_host_api_info_by_type(self.p.paWASAPI)["defaultOutputDevice"])
-            return d
+            pass
+        try:
+            return self.pa.get_device_info_by_index(
+                self.pa.get_default_output_device_info()["index"])["name"]
+        except Exception:
+            return ""
 
     def read(self, frames):
         raw = self.stream.read(frames, exception_on_overflow=False)
         a = np.frombuffer(raw, dtype=np.float32)
-        ch = min(2, int(self.dev["maxInputChannels"]))
+        ch = getattr(self, "ch", 1) or 1
         if ch > 1:
             a = a.reshape(-1, ch).mean(axis=1)
         self.buf = np.concatenate((self.buf, a))[-int(self.rate * 3.2):]
@@ -417,8 +495,10 @@ class AutoCapture:
 
     def __init__(self, device_name=None):
         self.cap = None
-        if not self._open(device_name):
-            self.cap = Capture(None)
+        self.errs = []
+        if not self._open(device_name, self.errs) and not self._open_any(self.errs):
+            detail = "；".join("%s：%s" % (n, e) for n, e in self.errs[:3]) or "没有任何设备能开流"
+            raise DeviceOpenError("回环录制设备", detail)
         print("监听设备：%s（%d Hz）" % (self.cap.dev["name"], self.cap.rate), flush=True)
 
     def _saved(self):
@@ -433,7 +513,8 @@ class AutoCapture:
                 pass
         return None
 
-    def _open(self, want):
+    def _open(self, want, errs=None):
+        errs = errs if errs is not None else []
         for cand in (want, self._saved()):
             if not cand:
                 continue
@@ -441,7 +522,49 @@ class AutoCapture:
                 self.cap = Capture(cand)
                 print("使用指定设备：%s" % self.cap.dev["name"], flush=True)
                 return True
-            except SystemExit:
+            except Exception as e:       # SystemExit / DeviceOpenError / OSError 一视同仁
+                msg = getattr(e, "code", None) or str(e)
+                errs.append((cand, msg))
+                print("设备「%s」用不了：%s" % (cand, msg), flush=True)
+                continue
+        return False
+
+    def _open_any(self, errs=None):
+        """兜底：把回环设备从头到尾试一遍，能开哪台用哪台。
+
+        默认输出挂在虚拟声卡、蓝牙耳机换端点、设备索引变了的时候，
+        只试"默认回环"这一台会直接 -9996 崩掉；多试几台基本都能救回来。
+        """
+        errs = errs if errs is not None else []
+        try:
+            import pyaudiowpatch as pyaudio
+            pa = pyaudio.PyAudio()
+        except Exception as e:
+            errs.append(("PyAudio", str(e)))
+            return False
+        try:
+            devs = list(pa.get_loopback_device_info_generator())
+        except Exception as e:
+            errs.append(("枚举设备", str(e)))
+            devs = []
+        try:
+            pa.terminate()
+        except Exception:
+            pass
+        virt = ("fxsound", "voicemeeter", "virtual", "vb-audio", "yy", "虚拟",
+                "steam streaming", "nvidia broadcast")
+
+        def rank(d):
+            n = (d.get("name") or "").lower()
+            return 1 if any(v in n for v in virt) else 0
+
+        for d in sorted(devs, key=rank):
+            try:
+                self.cap = Capture(dev=d)
+                print("自动改用回环设备：%s" % d["name"], flush=True)
+                return True
+            except Exception as e:
+                errs.append((d.get("name") or "?", str(e)))
                 continue
         return False
 
@@ -1560,6 +1683,23 @@ if __name__ == "__main__":
                              "反馈问题请双击 诊断.bat，把生成的 诊断.txt 发给我。")
             sys.exit(1)
         raise
+    except DeviceOpenError as e:
+        msg = ("这台电脑上没有能打开的回环录制设备。\n\n"
+               "常见原因：默认输出接的是蓝牙耳机，或 FxSound / YY AI 这类虚拟声卡；"
+               "也可能扬声器在声音设置里被禁用、或被别的程序独占。\n\n")
+        if getattr(e, "detail", ""):
+            msg += "细节：" + str(e.detail)[:300] + "\n\n"
+        msg += ("怎么办：右键任务栏音量 → 声音设置，把输出改成真实的扬声器"
+                "（Realtek / 显示器音箱都行），把虚拟声卡禁用掉，再打开本程序；"
+                "也可以双击 诊断.bat，把生成的 诊断.txt 发给我。")
+        print("启动失败：" + msg.replace("\n\n", " "), flush=True)
+        try:
+            with open(os.path.join(state_dir(), "出错日志.txt"), "a", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  设备打不开：" + msg + "\n")
+        except Exception:
+            pass
+        show_error(msg)
+        sys.exit(1)
     except Exception:
         import traceback
         txt = traceback.format_exc()
