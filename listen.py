@@ -1304,30 +1304,54 @@ def write_diag():
                 pass
     a("")
     a("记住的设备：" + (saved_device() or "（跟随系统默认）"))
-    for fname, keep in (("run.log", 25), ("出错日志.txt", 60)):
+    a("")
+    a("—— 资源完整性 ——")
+    for sub, want in (("snd", 17), ("snd_boost", 17)):
+        d = os.path.join(HERE, sub)
+        try:
+            n = len([x for x in os.listdir(d) if str(x).lower().endswith(".wav")])
+            a("%s：%d 段%s" % (sub, n, "" if n >= want else "（不完整，可能是解压没解全）"))
+        except Exception as e:
+            a("%s：读不了 %r（文件夹缺失？）" % (sub, e))
+    try:
+        a("groups.json：%d 字节" % os.path.getsize(os.path.join(HERE, "groups.json")))
+    except Exception as e:
+        a("groups.json：读不了 %r" % (e,))
+    a("")
+    a("—— 日志 ——")
+    for fname, keep in (("run.log", 30), ("run.prev.log", 30), ("出错日志.txt", 40)):
         p = os.path.join(state_dir(), fname)
         a("")
         if not os.path.exists(p):
             a("—— %s：不存在 ——" % fname)
             continue
-        a("—— %s 末尾 %d 行 ——" % (fname, keep))
+        try:
+            size = os.path.getsize(p)
+        except Exception:
+            size = -1
+        a("—— %s 末尾 %d 行（文件共 %d 字节）——" % (fname, keep, size))
         try:
             lines = open(p, encoding="utf-8", errors="replace").read().splitlines()
-            out.extend(lines[-keep:])
+            out.extend(lines[-keep:] or ["（空文件：这次运行还没来得及写内容）"])
         except Exception as e:
             a("读不了：%r" % (e,))
-    path = os.path.join(state_dir(), "诊断.txt")
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("\n".join(out))
-    except Exception:
+    a("")
+    a("—— 说明 ——")
+    a("这个文件是程序自动生成的，把它发给作者就能定位问题；不含任何游戏数据。")
+    # 先写程序目录（用户一眼能找到），不行退状态目录，再不行退桌面
+    targets = []
+    if getattr(sys, "frozen", False):
+        targets.append(os.path.dirname(os.path.abspath(sys.executable)))
+    targets += [state_dir(), os.path.join(os.path.expanduser("~"), "Desktop")]
+    for d in targets:
+        path = os.path.join(d, "诊断.txt")
         try:
-            path = os.path.join(os.path.expanduser("~"), "Desktop", "诊断.txt")
             with open(path, "w", encoding="utf-8") as f:
                 f.write("\n".join(out))
+            return path
         except Exception:
-            pass
-    return path
+            continue
+    return os.path.join(state_dir(), "诊断.txt")
 
 
 def main():
@@ -1476,14 +1500,24 @@ def _play_seq(picks, boost=False):
 
 
 def _setup_frozen_log():
-    """打包成无控制台 exe 后没有 stdout，把输出重定向到本地日志，免得 print 直接崩。"""
+    """打包成无控制台 exe 后没有 stdout，把输出重定向到本地日志，免得 print 直接崩。
+
+    启动时先把上一次的 run.log 转存成 run.prev.log：这样出问题后跑 诊断.bat，
+    诊断文件里既有上一次（可能崩掉的）那次运行，也有这次的，不至于把现场清空。
+    """
     if not getattr(sys, "frozen", False):
         return None
     base = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
                         "战地行商听声辨物")
     try:
         os.makedirs(base, exist_ok=True)
-        f = open(os.path.join(base, "run.log"), "w", encoding="utf-8", buffering=1)
+        log = os.path.join(base, "run.log")
+        try:
+            if os.path.exists(log) and os.path.getsize(log) > 0:
+                os.replace(log, os.path.join(base, "run.prev.log"))
+        except Exception:
+            pass
+        f = open(log, "w", encoding="utf-8", buffering=1)
         sys.stdout = f
         sys.stderr = f
         return base
