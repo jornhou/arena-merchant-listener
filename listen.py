@@ -19,11 +19,19 @@ import queue
 import sys
 import threading
 import time
+
+_T0 = time.time()   # 进程里能记的最早时刻，配合 ZD_TIMING 看启动卡在哪一段
 import wave
 
-import numpy as np
+np = None           # 延迟导入：numpy 冷启动要一两秒，先让小窗出来再导（见 _load_numpy）
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# 打包后 HERE 指向 exe 旁边的资源目录（onedir 结构下是 exe 同级的 _internal），
+# 这一版不再每次启动把整个程序解压到 %TEMP%，杀软误报和"首次十几秒没窗口"都没了。
+
+APP_NAME = "战地行商 · 听声辨物"
+APP_VERSION = "1.0.5"
+APP_ID = "arena-merchant-listener"
 
 
 def state_dir():
@@ -49,6 +57,7 @@ PREROLL = 0.06      # 提前一点，避免切掉起音
 DEVICE = None       # --device 指定的设备名片段
 SELFTEST_LOG = None # 自检时记录识别序列
 READY = threading.Event()   # 采集流就绪
+DEVICE_CHANGED = threading.Event()  # 小窗里换过设备，让监听线程自动重连
 RECORD_PATH = None  # 调试：把采集到的声音存成 wav
 
 # 音色指纹：16k 采样下 2048 点 FFT（频率分辨率 7.8Hz），24 个对数频带
@@ -58,7 +67,21 @@ W_TONE = 0.15       # 音色余弦权重（实测 0.15 最优，调到 0.25/0.35
 AUG_N = 3           # 每类模板的增广份数：叠不同频响倾斜，吸收扬声器/耳机差异
 COARSE_K = 8        # 粗筛保留的候选类数，避免全量比对拖慢实时
 RECHECK_SCORE = 0.60  # 首选分数低于这个值就退回全量精算，防止粗筛漏掉真答案
-BEDGE = np.round(np.geomspace(80.0, 7000.0, NBAND + 1) / (TSR / 2048)).astype(int)
+BEDGE = None        # 24 个频带的边界，和 numpy 一起推迟计算（见 _load_numpy）
+
+
+def _load_numpy():
+    """把 numpy 的导入推迟到小窗已经出现之后。
+
+    冷启动时 numpy 那一堆 pyd 要被杀软扫一遍，一秒多就没跑；放在模块顶部的话
+    用户看到的就是"双击了、什么都没发生"。窗口先出来，再慢慢导。
+    """
+    global np, BEDGE
+    if np is not None:
+        return
+    import numpy
+    np = numpy
+    BEDGE = np.round(np.geomspace(80.0, 7000.0, NBAND + 1) / (TSR / 2048)).astype(int)
 
 
 # ---------------------------------------------------------------- 素材
@@ -496,6 +519,11 @@ def pick_device_gui():
         devs = []
     if not devs:
         print("没找到回环录制设备（WASAPI 不可用）。", flush=True)
+        show_error("没找到任何可监听的输出设备（WASAPI 回环不可用）。\n\n"
+                   "这一般是声卡驱动异常或输出设备被禁用：\n"
+                   "1) 设备管理器里把声卡驱动重装一次；\n"
+                   "2) 或者把扬声器/耳机重新插拔、设为默认输出，再开一次。\n\n"
+                   "还不行就双击 诊断.bat，把生成的 诊断.txt 发给我。")
         return 1
     try:
         dflt = pa.get_default_wasapi_loopback()["index"]
@@ -614,12 +642,14 @@ class Overlay:
         self.tk = tk
         self.q = queue.Queue()
         self.root = tk.Tk()
-        self.root.title("战地行商 · 听声辨物")
+        self.root.title("%s v%s" % (APP_NAME, APP_VERSION))
         self.root.geometry("452x120+40+40")
         self.root.configure(bg="#0e1411")
         self.root.attributes("-topmost", True)
         self.root.protocol("WM_DELETE_WINDOW", self._quit)
         self.dead = False
+        self._tip = ""
+        self.proc = None
 
         # 空态：只一句提示
         self.idle = tk.Label(self.root, text="等待拾取音…", bg="#0e1411", fg="#8d968f",
@@ -627,7 +657,8 @@ class Overlay:
         self.idle.place(x=16, y=16)
         # 底部小字：正在听哪个设备（听错设备时点「select-device.bat」换一个）
         self.devhint = tk.Label(self.root, text="", bg="#0e1411", fg="#5f6a63",
-                                font=("Microsoft YaHei", 8), anchor="w", justify="left")
+                                font=("Microsoft YaHei", 8), anchor="w", justify="left",
+                                wraplength=420)
         self.devhint.place(x=16, y=100)
         # 内容：只有大金，按占格分行
         self.t4 = tk.Label(self.root, text="", bg="#0e1411", fg="#e9e4d6",
@@ -643,6 +674,13 @@ class Overlay:
         self.btn.clear = tk.Button(self.root, text="清空", command=self._clear, bg="#1a231d",
                                    fg="#8d968f", bd=0, font=("Microsoft YaHei", 9), cursor="hand2")
         self.btn.clear.place(x=406, y=60)
+        # 换设备：不用退出程序、也不用去双击 bat
+        self.btn.dev = tk.Button(self.root, text="设备", command=self._open_device, bg="#1a231d",
+                                 fg="#8d968f", bd=0, font=("Microsoft YaHei", 9), cursor="hand2")
+        # 灰色提示：没结果时告诉用户听的是哪台、为什么没声音
+        self.tip = tk.Label(self.root, text="", bg="#0e1411", fg="#7d857e",
+                            font=("Microsoft YaHei", 8), anchor="w", justify="left",
+                            wraplength=420)
 
         # 最近一次结果 + 当前选的格型
         self.last_info = None
@@ -664,6 +702,31 @@ class Overlay:
             self.devhint.configure(text="正在听：" + name)
         except Exception:
             pass
+
+    def set_tip(self, text):
+        """底部灰色提示。只在还没有结果时显示，有结果就不打扰。"""
+        text = text or ""
+        if getattr(self, "_tip", "") == text:
+            return
+        self._tip = text
+        try:
+            self.tip.configure(text=self._tip)
+            self._layout()
+        except Exception:
+            pass
+
+    def _open_device(self):
+        """换设备：单开一个自己的 --select-device 窗口，选完关掉就自动重连。"""
+        try:
+            import subprocess
+            if getattr(sys, "frozen", False):
+                args = [sys.executable, "--select-device"]
+            else:
+                args = [sys.executable, os.path.abspath(__file__), "--select-device"]
+            self.proc = subprocess.Popen(args)
+            self.set_tip("在弹窗里选游戏真正出声的那台，点「记住这个」；关掉那个窗口就会自动换过去。")
+        except Exception as e:
+            self.set_tip("打不开选设备窗口：%s" % e)
 
     def _clear(self):
         self.last_info = None
@@ -736,13 +799,32 @@ class Overlay:
         self._layout()
 
     def _layout(self):
-        """内容 + 概率 + 格型条，窗口按内容高度收缩。"""
+        """内容 + 概率 + 格型条，窗口按内容高度收缩。
+
+        没结果时也要把「正在听：哪台设备」和「换设备」摆出来——上一版这两个
+        都藏在只有出过结果才会显示的位置，听错设备的人永远看不到。
+        """
         if self.last_info is None:
-            total = 62
-            self.root.geometry("452x%d+%d+%d" % (total, self.root.winfo_x(), self.root.winfo_y()))
-            self.devhint.place(x=16, y=100)
+            self.t4.place_forget()
             self.chip_frame.place_forget()
+            self.t3.place_forget()
+            self.bar.place_forget()
+            self.btn.clear.place_forget()
+            self.idle.place(x=16, y=18)
+            self.btn.dev.place(x=372, y=12, width=64, height=26)
+            y = 52
+            if self._tip:
+                self.tip.place(x=16, y=y)
+                self.root.update_idletasks()
+                y = y + max(18, self.tip.winfo_reqheight()) + 8
+            else:
+                self.tip.place_forget()
+            total = max(96, y + 30)
+            self.devhint.place(x=16, y=total - 26)
+            self.root.geometry("452x%d+%d+%d" % (total, self.root.winfo_x(), self.root.winfo_y()))
             return
+        self.idle.place_forget()
+        self.tip.place_forget()
         self.t4.place(x=16, y=16)
         self.root.update_idletasks()
         h4 = max(16, self.t4.winfo_reqheight())
@@ -755,10 +837,11 @@ class Overlay:
             self.root.update_idletasks()
             chip_h = self.chip_frame.winfo_reqheight()
         ydev = (ychip + chip_h + 8) if chip_h else (ybar + 32)
-        total = ydev + 18
+        total = ydev + 24
         self.root.geometry("452x%d+%d+%d" % (total, self.root.winfo_x(), self.root.winfo_y()))
         self.t3.place(x=16, y=y3)
         self.bar.place(x=16, y=ybar)
+        self.btn.dev.place(x=330, y=y3 + 1, width=56, height=24)
         self.btn.clear.place(x=406, y=y3 + 4)
         self.devhint.place(x=16, y=ydev)
 
@@ -770,10 +853,15 @@ class Overlay:
                 self.last_score = res[0][0]
                 self.last_weak = weak
                 # 只有大金（按占格分行）+ 概率，其余一律不显示
+                self._tip = ""
                 self.idle.place_forget()
                 self._render()
         except queue.Empty:
             pass
+        # 选设备窗口关掉了：让监听线程按新选的设备重连，不用退出程序
+        if self.proc is not None and self.proc.poll() is not None:
+            self.proc = None
+            DEVICE_CHANGED.set()
         if not self.dead:
             self.root.after(80, self._poll)
 
@@ -919,10 +1007,24 @@ def listen(refs, overlay=None, seconds=None, cap=None):
     force_at = float(os.environ.get("ZD_RECONNECT_AFTER", "0") or 0)
     print("比对窗口 %.1fs，间隔 %.2fs" % (scan / rate, tick), flush=True)
     rec = [] if RECORD_PATH else None
+    last_real = time.time()     # 最近一次真的听到声音的时刻
+    no_sound_hint = False
     try:
         while True:
             if seconds and time.time() - t0 > seconds:
                 break
+            if DEVICE_CHANGED.is_set():
+                DEVICE_CHANGED.clear()
+                print("小窗里换过设备，按新选的设备重连…", flush=True)
+                cap = reconnect(cap, overlay)
+                last_cnt, last_progress, due = cap.counter, time.time(), 0.0
+                last_peak.clear()      # 新对象计数从 0 重来，旧的去重记录必须丢掉
+                last_weak.clear()
+                last_real = time.time()
+                no_sound_hint = False
+                if overlay:
+                    overlay.set_tip("")
+                continue
             READY.set()
             got = cap.pick(scan)          # 拿最新窗口（Capture 顺便读一小块，AutoCapture 由后台线程喂）
             now_t = time.time()
@@ -968,6 +1070,18 @@ def listen(refs, overlay=None, seconds=None, cap=None):
             win, base_abs, now_c, dev_name = got
             if rec is not None:
                 rec.append(win.copy())
+            # 25 秒一点声音都没有：十有八九是听错了设备，直接在窗口上说出来
+            rms_now = float(np.sqrt(np.mean(win * win)))
+            if rms_now > 0.0025:
+                last_real = now_t
+                if no_sound_hint:
+                    no_sound_hint = False
+                    if overlay:
+                        overlay.set_tip("")
+            elif overlay and not no_sound_hint and now_t - last_real > 25.0:
+                no_sound_hint = True
+                overlay.set_tip("已经 25 秒没听到任何声音：确认游戏是从下面这台设备出声的；"
+                                "不对就点右上「设备」换一台。")
             res = match(refs, win)
             if os.environ.get("ZD_DEBUG"):
                 lag = (time.time() - getattr(cap, "t_start", now_t)) - now_c / rate
@@ -1074,6 +1188,148 @@ def check_offline(refs):
     return hits == total
 
 
+# ---------------------------------------------------------------- 排障兜底
+def _msgbox(kind, title, text):
+    """没有控制台时也要把话摆到用户眼前。
+
+    上一版最坑的一点：窗口版 exe 一旦启动失败就静默退出，用户只看到"双击没反应"。
+    """
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        r = tk.Tk()
+        r.withdraw()
+        r.attributes("-topmost", True)
+        getattr(messagebox, kind)(title, text)
+        r.destroy()
+    except Exception:
+        print(text, flush=True)
+
+
+def show_error(text, title=None):
+    _msgbox("showerror", title or APP_NAME, text)
+
+
+_MUTEX = None
+
+
+def acquire_single_instance():
+    """同一个程序开两份会抢同一台音频设备，表现为"有时出结果有时不出"。"""
+    global _MUTEX
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        _MUTEX = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\" + APP_ID)
+        return ctypes.windll.kernel32.GetLastError() != 183   # ERROR_ALREADY_EXISTS
+    except Exception:
+        return True
+
+
+def saved_device():
+    p = os.path.join(state_dir(), AutoCapture.SAVE)
+    try:
+        if os.path.exists(p):
+            return open(p, encoding="utf-8").read().strip() or None
+    except Exception:
+        pass
+    return None
+
+
+def write_diag():
+    """把排障要看的东西一次性写成一个 txt，让报"不能用"的人只回传这一个文件。"""
+    out = []
+    a = out.append
+    a("%s  v%s  诊断信息" % (APP_NAME, APP_VERSION))
+    a("生成时间：" + time.strftime("%Y-%m-%d %H:%M:%S"))
+    a("程序路径：" + (sys.executable if getattr(sys, "frozen", False)
+                  else os.path.abspath(__file__)))
+    a("运行方式：" + ("打包版（文件夹）" if getattr(sys, "frozen", False) else "源码"))
+    a("资源目录：" + HERE)
+    a("状态目录：" + state_dir())
+    try:
+        import platform
+        a("系统：" + platform.platform() + " / " + platform.machine())
+    except Exception:
+        pass
+    a("Python：" + sys.version.split()[0])
+    a("")
+    a("—— 音频设备 ——")
+    pa = None
+    try:
+        import pyaudiowpatch as pyaudio
+        pa = pyaudio.PyAudio()
+    except Exception as e:
+        a("音频库加载失败：%r" % (e,))
+    if pa is not None:
+        try:
+            loops, outs = [], []
+            try:
+                for d in pa.get_loopback_device_info_generator():
+                    loops.append("  [%d] %s  %d Hz  %d ch" % (
+                        d["index"], d["name"], d["defaultSampleRate"], d["maxInputChannels"]))
+            except Exception as e:
+                a("列回环设备出错：%r" % (e,))
+            try:                     # WASAPI 的 hostApi 索引（别用 pa.paWASAPI，这个版本没这个常量）
+                wasapi_idx = None
+                for hi in range(pa.get_host_api_count()):
+                    if pa.get_host_api_info_by_index(hi)["type"] == 13:   # 13 = WASAPI
+                        wasapi_idx = hi
+                        break
+            except Exception:
+                wasapi_idx = None
+            try:
+                for i in range(pa.get_device_count()):
+                    d = pa.get_device_info_by_index(i)
+                    if wasapi_idx is not None and d.get("hostApi") != wasapi_idx:
+                        continue          # 只列 WASAPI 的，免得 MME/DirectSound 的重复项刷屏
+                    if int(d.get("maxOutputChannels", 0)) > 0 and "Loopback" not in d["name"]:
+                        outs.append("  [%d] %s  %d Hz" % (i, d["name"], d["defaultSampleRate"]))
+            except Exception as e:
+                a("列输出设备出错：%r" % (e,))
+            a("输出设备 %d 台：" % len(outs))
+            out.extend(outs or ["  （没有）"])
+            a("")
+            a("回环设备 %d 台：" % len(loops))
+            out.extend(loops or ["  （没有：这台机器没开回环录制，程序听不到系统声音）"])
+            a("")
+            try:
+                a("系统默认输出对应回环：" + pa.get_default_wasapi_loopback()["name"])
+            except Exception as e:
+                a("取不到系统默认回环：%r" % (e,))
+        finally:
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+    a("")
+    a("记住的设备：" + (saved_device() or "（跟随系统默认）"))
+    for fname, keep in (("run.log", 25), ("出错日志.txt", 60)):
+        p = os.path.join(state_dir(), fname)
+        a("")
+        if not os.path.exists(p):
+            a("—— %s：不存在 ——" % fname)
+            continue
+        a("—— %s 末尾 %d 行 ——" % (fname, keep))
+        try:
+            lines = open(p, encoding="utf-8", errors="replace").read().splitlines()
+            out.extend(lines[-keep:])
+        except Exception as e:
+            a("读不了：%r" % (e,))
+    path = os.path.join(state_dir(), "诊断.txt")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(out))
+    except Exception:
+        try:
+            path = os.path.join(os.path.expanduser("~"), "Desktop", "诊断.txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(out))
+        except Exception:
+            pass
+    return path
+
+
 def main():
     global DEVICE, FLOOR, VERBOSE, TICK
     ap = argparse.ArgumentParser()
@@ -1094,6 +1350,8 @@ def main():
                     help="自检时用放大音量的副本（环境噪声大时用）")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--record", default=None, help="调试：把采集的声音存成 wav")
+    ap.add_argument("--diag", action="store_true",
+                    help="把设备与日志信息写成 诊断.txt（反馈问题时发这个文件）")
     args = ap.parse_args()
     DEVICE = args.device
     VERBOSE = args.verbose
@@ -1106,8 +1364,30 @@ def main():
     if args.select_device:
         return pick_device_gui()
 
+    if args.diag:
+        p = write_diag()
+        print("诊断信息已写到：%s" % p, flush=True)
+        if getattr(sys, "frozen", False):      # 源码跑有控制台，不用弹框
+            _msgbox("showinfo", APP_NAME, "诊断信息已写到：\n\n%s\n\n把这个文件发给我就行。" % p)
+        return 0
+
+    ov = None
+    if not (args.list or args.check or args.selftest or args.selftest_all):
+        # 先把小窗亮出来：加载 17 段样本要两三秒，别让人对着空白桌面等、以为没打开
+        ov = Overlay(None)
+        ov.set_dev("正在加载声音样本…")
+        try:
+            ov.root.update()
+        except Exception:
+            pass
+        _mark("窗口已出现")
+
+    _load_numpy()      # 窗口已经看得见了，这才开始导 numpy、读样本
+    _mark("numpy 就绪")
+
     groups = json.load(open(os.path.join(HERE, "groups.json"), encoding="utf-8"))
     refs = load_refs(os.path.join(HERE, "snd"), groups)
+    _mark("样本就绪")
 
     if args.list:
         import pyaudiowpatch as pyaudio
@@ -1171,8 +1451,11 @@ def main():
         SELFTEST_LOG = None
         return
 
-    ov = Overlay(groups)
+    if ov is None:
+        ov = Overlay(None)
     cap0 = Capture(DEVICE) if DEVICE else AutoCapture()      # 主线程开流
+    _mark("采集流就绪")
+    ov.set_dev(cap0.dev["name"])
     th = threading.Thread(target=listen, args=(refs, ov), kwargs={"cap": cap0}, daemon=True)
     th.start()
     ov.run()
@@ -1208,11 +1491,40 @@ def _setup_frozen_log():
         return None
 
 
+def _mark(name):
+    """启动分段计时（ZD_TIMING=1 时写进 run.log），平时不输出。"""
+    if os.environ.get("ZD_TIMING"):
+        print("计时 %-14s %+.2fs" % (name, time.time() - _T0), flush=True)
+
+
 if __name__ == "__main__":
+    # 同一个程序开两份会抢同一台音频设备（表现为"有时出结果有时不出"），先挡住。
+    CLI_ONLY = ("--select-device", "--diag", "--list", "--check", "--selftest",
+                "--selftest-all", "--record", "-h", "--help")
+    if not any(a in sys.argv for a in CLI_ONLY) and not acquire_single_instance():
+        show_error("这个程序已经在开着呢，不用开第二份。\n\n"
+                   "看屏幕左上角那个「%s」小窗；如果找不到它，"
+                   "在任务管理器里结束 ArenaMerchantListener.exe 再重新打开。" % APP_NAME)
+        sys.exit(0)
+
     FROZEN_DIR = _setup_frozen_log()
+    _mark("模块导入")
     try:
         main()
-    except SystemExit:
+    except SystemExit as e:
+        # 关键修复：以前这里直接 raise，窗口版 exe 就静默退出，用户只看到"双击没反应"。
+        msg = e.code
+        if isinstance(msg, str) and msg.strip():
+            msg = msg.strip()
+            print("启动中止：" + msg, flush=True)
+            try:
+                with open(os.path.join(state_dir(), "出错日志.txt"), "a", encoding="utf-8") as f:
+                    f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  启动中止：" + msg + "\n")
+            except Exception:
+                pass
+            show_error(msg + "\n\n换设备可以点小窗右上角「设备」；"
+                             "反馈问题请双击 诊断.bat，把生成的 诊断.txt 发给我。")
+            sys.exit(1)
         raise
     except Exception:
         import traceback
@@ -1224,9 +1536,7 @@ if __name__ == "__main__":
                 f.write(time.strftime("%Y-%m-%d %H:%M:%S\n") + txt + "\n")
         except Exception:
             pass
-        try:
-            import tkinter.messagebox as mb
-            mb.showerror("战地行商 · 听声辨物", "程序出错了：\n\n" + txt[-1200:])
-        except Exception:
-            pass
+        print(txt, flush=True)
+        show_error("程序出错了：\n\n" + txt[-1200:] +
+                   "\n\n反馈问题请双击 诊断.bat，把生成的 诊断.txt 发给我。")
         raise

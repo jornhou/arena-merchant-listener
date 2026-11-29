@@ -1,0 +1,30 @@
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 0, 5, 0),
+    prodvers=(1, 0, 5, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '080404b0',
+          [StringStruct('CompanyName', 'jornhou'),
+           StringStruct('FileDescription', '战地行商 · 听声辨物'),
+           StringStruct('FileVersion', '1.0.5'),
+           StringStruct('InternalName', 'ArenaMerchantListener'),
+           StringStruct('LegalCopyright', '个人作品，与腾讯 / MoreFun 无关'),
+           StringStruct('OriginalFilename', 'ArenaMerchantListener.exe'),
+           StringStruct('ProductName', '战地行商 · 听声辨物'),
+           StringStruct('ProductVersion', '1.0.5')]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)
