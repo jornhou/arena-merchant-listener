@@ -85,7 +85,7 @@ python listen.py --check          # 离线，开发者本机 51/51
 python listen.py --selftest-all   # 真机播放，开发者本机 17/17
 ```
 `--check` 不依赖声卡，适合改算法后回归；`--selftest-all` 才是贴近真实链路的验证。
-v1.0.2 发布前的实测记录（开发者本机，Windows 11 + 板载声卡回环）：
+开发者本机实测记录（Windows 11 + 板载声卡回环）：
 | 验证 | 结果 | 条件 |
 | --- | --- | --- |
 | 严酷核对 | **170/170**，错判 0 | 17 类 × 10 轮；信噪比压到 10–18dB、音量随机、起音位置 0.05–0.35s 随机、叠加一阶频响倾斜、20% 概率混入另一段拾取音 |
@@ -106,6 +106,7 @@ arena-merchant-listener/
 ├─ item-shapes-raw.json       每件藏品的占格与参考价原始数据
 ├─ item-list.txt          人读版：17 组 → 138 件藏品全文
 ├─ requirements.txt
+├─ ver_info.txt        打包时的版本信息模板（PyInstaller --version-file 用）
 ├─ docs/
 │  ├─ usage.md         完整使用手册与常见问题
 │  └─ samples.md      自己录制样本的步骤
