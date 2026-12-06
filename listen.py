@@ -16,6 +16,7 @@ import collections
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -30,7 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # 这一版不再每次启动把整个程序解压到 %TEMP%，杀软误报和"首次十几秒没窗口"都没了。
 
 APP_NAME = "战地行商 · 听声辨物"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 APP_ID = "arena-merchant-listener"
 
 
@@ -239,6 +240,72 @@ class DeviceOpenError(RuntimeError):
         RuntimeError.__init__(self, "%s 打不开：%s" % (self.name, self.detail))
 
 
+def _lp_fir(cut, taps=63):
+    """Hamming 窗低通，cut 为归一化截止频率（相对 src 采样率，0~0.5）。"""
+    m = np.arange(taps) - (taps - 1) / 2.0
+    h = np.sinc(2.0 * cut * m) * np.hamming(taps)
+    s = float(h.sum())
+    return (h / s).astype(np.float32) if s else h.astype(np.float32)
+
+
+class _Resampler:
+    """把设备实际采样率统一搬到 48k。
+
+    2.4G 接收器（HECATE G5 那类）常被驱动锁在 96k/192k，Windows 面板里还改不动。
+    原实现按设备标称率存 buf、却按 48k 算窗口和步进，时间轴被拉长 2~4 倍，
+    波形相关度直接摊平，于是永远认不出来（小窗一直"等待拾取音"）。
+    这里降采样前先过一道低通防混叠，块之间用 pending + 分数插值保持相位连续。
+    """
+
+    def __init__(self, src_rate, dst_rate=SR):
+        self.src = int(src_rate)
+        self.dst = int(dst_rate or SR)
+        self.step = self.src / float(self.dst)
+        self.pend = np.zeros(0, dtype=np.float32)
+        self.pos = 0.0
+        self.fir = _lp_fir(0.47 * self.dst / float(self.src)) if self.src > self.dst else None
+
+    def __call__(self, x):
+        x = np.asarray(x, dtype=np.float32).reshape(-1)
+        if len(x) == 0 or abs(self.step - 1.0) < 1e-9:
+            return x
+        buf = np.concatenate((self.pend, x)) if len(self.pend) else x
+        if self.fir is not None and len(buf) > 3:
+            buf = np.convolve(buf, self.fir, mode="same").astype(np.float32)
+        if len(buf) < 2:
+            self.pend = buf
+            return np.zeros(0, dtype=np.float32)
+        n_out = int((len(buf) - 1 - self.pos) / self.step) + 1
+        if n_out <= 0:
+            self.pend = buf
+            return np.zeros(0, dtype=np.float32)
+        idx = self.pos + np.arange(n_out) * self.step
+        i0 = np.floor(idx).astype(np.int64)
+        frac = (idx - i0).astype(np.float32)
+        i1 = np.minimum(i0 + 1, len(buf) - 1)
+        out = buf[i0] * (1.0 - frac) + buf[i1] * frac
+        self.pos = float(idx[-1] + self.step)
+        keep = int(np.floor(self.pos))
+        if keep > 0:
+            buf = buf[keep:]
+            self.pos -= keep
+        self.pend = buf
+        return out
+
+
+def _norm_devname(name):
+    """设备名归一化：去 [Loopback]、去 "3- " / "(3) " 这类端口前缀、去空白大小写。
+
+    同一只 2.4G 接收器插到不同口（或驱动重复安装）会被枚举成
+    "扬声器 (HECATE G5)"、"3- 扬声器 (HECATE G5)"，原来按全等匹配保活永远配不上，
+    回环没人喂静音，read 就永久卡住。
+    """
+    s = (name or "").replace("[Loopback]", "").strip().lower()
+    s = re.sub(r"^\(?\d+\)?[-\s]+", "", s)
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
 class Capture:
     def __init__(self, device_name=None, dev=None, pa=None):
         import pyaudiowpatch as pyaudio
@@ -254,6 +321,8 @@ class Capture:
         self.noise = 0.004
         self.last_t = time.time()
         self.ch = 1
+        self.work_rate = SR      # 内部统一按 48k 存、按 48k 比对
+        self.rs = None           # 设备采样率不是 48k 时的重采样器
         try:
             self._open_stream(pyaudio)
         except DeviceOpenError:
@@ -301,6 +370,8 @@ class Capture:
                         frames_per_buffer=2048,
                     )
                     self.rate, self.ch = r, c
+                    self.rs = _Resampler(r, SR) if r != SR else None
+                    self.work_rate = SR
                     self.tried.append("%dch@%d OK" % (c, r))
                     return True
                 except Exception as e:
@@ -336,6 +407,17 @@ class Capture:
         self.silent_since = time.time()
         return False
 
+    def _to_work(self, a):
+        """把设备实际采样率的单声道数据搬到 48k；已经是 48k 就直接返回。"""
+        if getattr(self, "rs", None) is None:
+            return a
+        try:
+            y = self.rs(a)
+        except Exception:
+            self.rs = None
+            return a
+        return y if len(y) else np.zeros(0, dtype=np.float32)
+
     def _pump(self):
         """后台按设备的真实节奏连续读，保证音频不断、不丢、不落后。"""
         ch = getattr(self, "ch", 1) or 1
@@ -352,7 +434,10 @@ class Capture:
             a = np.frombuffer(raw, dtype=np.float32)
             if ch > 1:
                 a = a.reshape(-1, ch).mean(axis=1)
-            self.buf = np.concatenate((self.buf, a))[-int(self.rate * 3.2):]
+            a = self._to_work(a)
+            if len(a) == 0:
+                continue
+            self.buf = np.concatenate((self.buf, a))[-int(self.work_rate * 3.2):]
             self.counter += len(a)
             if float(np.sqrt(np.mean(np.square(a)))) > 1e-3:
                 self.silent_since = None
@@ -363,11 +448,13 @@ class Capture:
         """往这个设备对应的扬声器持续写静音，回环才不会因为"没人放声音"而卡死。"""
         try:
             base = self.dev["name"].replace("[Loopback]", "").strip()
+            nb = _norm_devname(base)
             out = None
             for i in range(self.pa.get_device_count()):
                 d = self.pa.get_device_info_by_index(i)
+                nd = _norm_devname(d["name"])
                 if (int(d["maxOutputChannels"]) > 0 and "Loopback" not in d["name"]
-                        and d["name"].strip() == base):
+                        and (nd == nb or (nb and (nb in nd or nd in nb)))):
                     out = d
                     break
             if out is None:
@@ -457,7 +544,8 @@ class Capture:
         ch = getattr(self, "ch", 1) or 1
         if ch > 1:
             a = a.reshape(-1, ch).mean(axis=1)
-        self.buf = np.concatenate((self.buf, a))[-int(self.rate * 3.2):]
+        a = self._to_work(a)
+        self.buf = np.concatenate((self.buf, a))[-int(self.work_rate * 3.2):]
         self.counter += len(a)
         return a
 
@@ -469,7 +557,7 @@ class Capture:
 
     def window(self, onset_counter, sec):
         start = max(0, onset_counter - self.counter + len(self.buf))
-        n = int(self.rate * sec)
+        n = int(self.work_rate * sec)
         seg = self.buf[start:start + n]
         return seg
 
@@ -515,7 +603,7 @@ class AutoCapture:
         if not self._open(device_name, self.errs) and not self._open_any(self.errs):
             detail = "；".join("%s：%s" % (n, e) for n, e in self.errs[:3]) or "没有任何设备能开流"
             raise DeviceOpenError("回环录制设备", detail)
-        print("监听设备：%s（%d Hz）" % (self.cap.dev["name"], self.cap.rate), flush=True)
+        print("监听设备：%s（采集 %d Hz → 比对 %d Hz）" % (self.cap.dev["name"], self.cap.rate, self.cap.work_rate), flush=True)
 
     def _saved(self):
         # 免安装版的 HERE 是临时解压目录，写入会被清掉，所以状态统一放 %LOCALAPPDATA%
@@ -592,7 +680,7 @@ class AutoCapture:
 
     @property
     def rate(self):
-        return self.cap.rate
+        return getattr(self.cap, "work_rate", None) or self.cap.rate
 
     @property
     def counter(self):
@@ -626,7 +714,7 @@ def reconnect(old, overlay=None, tries=10):
             overlay.set_dev("正在重连音频设备…")
         try:
             c = AutoCapture(DEVICE)
-            print("已接上设备：%s（%d Hz）" % (c.dev["name"], c.rate), flush=True)
+            print("已接上设备：%s（采集 %d Hz → 比对 %d Hz）" % (c.dev["name"], c.cap.rate, c.cap.work_rate), flush=True)
             if overlay:
                 overlay.set_dev(c.dev["name"])
             return c
@@ -1129,7 +1217,7 @@ def listen(refs, overlay=None, seconds=None, cap=None):
     # 音频流必须在主线程里开，放到子线程里开会听不到别的程序（比如游戏）放出来的声音
     if cap is None:
         cap = Capture(DEVICE) if DEVICE else AutoCapture()
-    rate = cap.rate
+    rate = int(getattr(cap, "work_rate", None) or getattr(cap, "rate", SR) or SR)
     if overlay:
         overlay.set_dev(cap.dev["name"])
     tick = TICK                # 每 0.12s 对最近 1.2s 音频做一次全量比对

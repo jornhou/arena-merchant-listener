@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 5, 0),
-    prodvers=(1, 0, 5, 0),
+    filevers=(1, 0, 8, 0),
+    prodvers=(1, 0, 8, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
           '080404b0',
           [StringStruct('CompanyName', 'jornhou'),
            StringStruct('FileDescription', '战地行商 · 听声辨物'),
-           StringStruct('FileVersion', '1.0.5'),
+           StringStruct('FileVersion', '1.0.8'),
            StringStruct('InternalName', 'ArenaMerchantListener'),
            StringStruct('LegalCopyright', '个人作品，与腾讯 / MoreFun 无关'),
            StringStruct('OriginalFilename', 'ArenaMerchantListener.exe'),
            StringStruct('ProductName', '战地行商 · 听声辨物'),
-           StringStruct('ProductVersion', '1.0.5')]
+           StringStruct('ProductVersion', '1.0.8')]
         )
       ]
     ),
