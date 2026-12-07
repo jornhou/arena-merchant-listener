@@ -31,7 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # 这一版不再每次启动把整个程序解压到 %TEMP%，杀软误报和"首次十几秒没窗口"都没了。
 
 APP_NAME = "战地行商 · 听声辨物"
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 APP_ID = "arena-merchant-listener"
 
 
@@ -306,6 +306,31 @@ def _norm_devname(name):
     return s
 
 
+HFP_HINTS = ("hands-free", "handsfree", "ag audio", "免持", "免手持", "headset earphone")
+BT_HINTS = ("蓝牙", "bluetooth", "airpods", "buds", "freebuds", "soundcore", "edifier",
+            "漫步者", "jbl", "bose", "beats", "wh-1000", "wf-1000", "galaxy",
+            "stereo", "立体声", " bt", "bt)")
+
+
+def _is_hfp(name):
+    """是不是蓝牙「免持 / Hands-Free」那条端点（16k 单声道，音质最差、最容易断）。"""
+    s = (name or "").lower()
+    return any(k in s for k in HFP_HINTS)
+
+
+def _is_bt(name):
+    """粗判是不是蓝牙端点。
+
+    Windows 给蓝牙耳机的名字几乎都带 Stereo / 立体声（A2DP）或
+    Hands-Free AG Audio（免持），再不然就是品牌名。判错的代价只是缓冲开大一点，
+    不会影响有线设备。
+    """
+    s = (name or "").lower()
+    if _is_hfp(s):
+        return True
+    return any(k in s for k in BT_HINTS)
+
+
 class Capture:
     def __init__(self, device_name=None, dev=None, pa=None):
         import pyaudiowpatch as pyaudio
@@ -313,7 +338,12 @@ class Capture:
         self.own_pa = pa is None
         self.pa = pa if pa is not None else pyaudio.PyAudio()
         self.dev = dev if dev is not None else self._pick(device_name)
+        self.dev_name = self.dev.get("name") or ""
+        self.bt = _is_bt(self.dev_name)        # 蓝牙：缓冲要大、重连要按名字重新找
+        self.hfp = _is_hfp(self.dev_name)      # 免持端点：16k 单声道，要提示换立体声
         self.rate = int(self.dev["defaultSampleRate"])
+        self.fpb = 4800 if self.bt else 2048   # 蓝牙一包约 100ms，缓冲给小了会溢出断流
+        self.read_chunk = int(min(4800, max(1200, (self.rate or SR) * 0.1)))
         self.buf = np.zeros(0, dtype=np.float32)
         self.blocks = []            # 按块存，避免每读一次就整段拼接（会越读越慢、越读越旧）
         self.counter = 0
@@ -341,8 +371,9 @@ class Capture:
     def _open_stream(self, pyaudio):
         """开采集流：参数不合就换一组再试。
 
-        真机上见过两种：回环端点 maxInputChannels 报 0，channels 就成 0，
-        PortAudio 直接判 -9996 Invalid device；还有蓝牙/USB 耳机只吃 44100。
+        真机上见过三种：回环端点 maxInputChannels 报 0，channels 就成 0，
+        PortAudio 直接判 -9996 Invalid device；蓝牙/部分 USB 耳机只吃 44100；
+        蓝牙免持端点只有 16000 单声道。
         """
         chs = []
         native = int(self.dev.get("maxInputChannels") or 0)
@@ -354,56 +385,126 @@ class Capture:
                 chs.append(c)
         self.tried = []          # 诊断/日志里要知道试过哪些组合
         rates = []
-        for r in (int(self.rate or 0), 48000, 44100, 16000):
+        for r in (int(self.rate or 0), 48000, 44100, 32000, 16000):
             if r >= 8000 and r not in rates:
                 rates.append(r)
+        combos = [(r, c) for r in rates for c in chs]
+        # 先问驱动这套参数收不收：蓝牙端点每硬开一次都要重新协商，很贵，
+        # 顺序排对了就少折腾。明确不支持（False）的排最后但仍然试一遍，免得驱动瞎报。
+        try:
+            pc = getattr(self, "_pcache", None)
+            if pc is None:
+                pc = self._pcache = {}
+
+            def prio(rc):
+                key = (self.dev.get("index"), rc[0], rc[1])
+                if key not in pc:
+                    pc[key] = self._probe(rc[0], rc[1])
+                ok = pc[key]
+                return 0 if ok else (1 if ok is None else 2)
+            combos.sort(key=prio)
+        except Exception:
+            pass
         last = None
-        for r in rates:
-            for c in chs:
+        for r, c in combos:
+            try:
+                self.stream = self.pa.open(
+                    format=pyaudio.paFloat32,
+                    channels=c,
+                    rate=r,
+                    input=True,
+                    input_device_index=self.dev["index"],
+                    frames_per_buffer=self.fpb,
+                )
+                self.rate, self.ch = r, c
+                self.read_chunk = int(min(4800, max(1200, r * 0.1)))
+                self.rs = _Resampler(r, SR) if r != SR else None
+                self.work_rate = SR
+                self.tried.append("%dch@%d OK" % (c, r))
+                return True
+            except Exception as e:
+                last = e
+                self.tried.append("%dch@%d %s" % (c, r, str(e)[:48]))
                 try:
-                    self.stream = self.pa.open(
-                        format=pyaudio.paFloat32,
-                        channels=c,
-                        rate=r,
-                        input=True,
-                        input_device_index=self.dev["index"],
-                        frames_per_buffer=2048,
-                    )
-                    self.rate, self.ch = r, c
-                    self.rs = _Resampler(r, SR) if r != SR else None
-                    self.work_rate = SR
-                    self.tried.append("%dch@%d OK" % (c, r))
-                    return True
-                except Exception as e:
-                    last = e
-                    self.tried.append("%dch@%d %s" % (c, r, str(e)[:48]))
-                    try:
-                        if getattr(self, "stream", None) is not None:
-                            self.stream.close()
-                    except Exception:
-                        pass
-                    self.stream = None
+                    if getattr(self, "stream", None) is not None:
+                        self.stream.close()
+                except Exception:
+                    pass
+                self.stream = None
         self.stream = None
         raise DeviceOpenError(self.dev.get("name") or "音频设备", "%s" % (last,))
 
+    def _probe(self, rate, ch):
+        """问驱动：(采样率, 声道) 这套收不收。True / False / None（问不出来）。"""
+        try:
+            return bool(self.pa.is_format_supported(
+                rate, input_device=self.dev["index"], input_channels=ch,
+                input_format=self.p.paFloat32))
+        except Exception:
+            return None
+
+    def _resolve(self, name):
+        """按名字重新找这台设备：蓝牙重连 / 换端口后 index 一定会变。"""
+        want = _norm_devname(name)
+        try:
+            devs = list(self.pa.get_loopback_device_info_generator())
+        except Exception:
+            devs = []
+        for d in devs:
+            if _norm_devname(d["name"]) == want:
+                return d
+        for d in devs:
+            nd = _norm_devname(d["name"])
+            if want and (want in nd or nd in want):
+                return d
+        return None
+
     def _reopen(self):
-        """设备闲置太久后，老的回环句柄就听不到新声音了，只能重开一次。"""
+        """设备闲置太久 / 蓝牙掉线之后，老的回环句柄就听不到新声音了：整条链路重来。
+
+        蓝牙耳机断开重连、或者在「立体声 / 免持」之间切 profile 时，Windows 会把
+        音频端点重新枚举一遍，index 必定变。老实现原地复用旧 index，重开一次就是
+        -9996 无效设备，试 6 次全失败，小窗就一直停在「等待拾取音」。
+        这里改成：丢掉旧 PyAudio → 新建 → 按名字重新认设备 → 再开流。
+        """
+        self.silent_since = time.time()
+        self.keep_alive = False
         try:
             self.stream.stop_stream()
             self.stream.close()
         except Exception:
             pass
-        for _ in range(6):
+        self.stream = None
+        try:
+            if getattr(self, "keep", None) is not None:
+                self.keep.stop_stream()
+                self.keep.close()
+        except Exception:
+            pass
+        self.keep = None
+        for _ in range(8):
             try:
+                try:                 # 设备表也可能已经变了，整个 PyAudio 重建
+                    self.pa.terminate()
+                except Exception:
+                    pass
+                self.pa = self.p.PyAudio()
+                dev = self._resolve(self.dev_name)
+                if dev is not None:
+                    self.dev = dev
+                    self.dev_name = dev.get("name") or self.dev_name
+                    self.bt = _is_bt(self.dev_name)
+                    self.hfp = _is_hfp(self.dev_name)
                 self._open_stream(self.p)
+                self._keepalive()
                 self.silent_since = time.time()
                 if os.environ.get("ZD_DEBUG"):
-                    print("  (重开采集流成功)", flush=True)
+                    print("  (重开采集流成功：%s)" % self.dev_name, flush=True)
                 return True
             except Exception as e:
                 if os.environ.get("ZD_DEBUG"):
                     print("  (重开失败 %s)" % e, flush=True)
-                time.sleep(0.2)
+                time.sleep(0.35)
         self.silent_since = time.time()
         return False
 
@@ -422,12 +523,14 @@ class Capture:
         """后台按设备的真实节奏连续读，保证音频不断、不丢、不落后。"""
         ch = getattr(self, "ch", 1) or 1
         while getattr(self, "alive", False):
-            # 一直没声音超过 1.5 秒：把流重开一下，老句柄会开始只吐静音
-            # 只在长时间（20 秒以上）全程无声音时才重开，避免打断正常拾取
-            if self.silent_since is not None and time.time() - self.silent_since > 20.0:
+            # 一直没声音超过一段时间：把流重开一下，老句柄会开始只吐静音。
+            # 蓝牙端点闲置 8 秒就会被驱动挂起（A2DP 省电），所以蓝牙这边等得短一点。
+            limit = 8.0 if getattr(self, "bt", False) else 20.0
+            if self.silent_since is not None and time.time() - self.silent_since > limit:
                 self._reopen()
             try:
-                raw = self.stream.read(2400, exception_on_overflow=False)
+                raw = self.stream.read(getattr(self, "read_chunk", 2400),
+                                       exception_on_overflow=False)
             except Exception:
                 time.sleep(0.15)
                 continue
@@ -450,15 +553,19 @@ class Capture:
             base = self.dev["name"].replace("[Loopback]", "").strip()
             nb = _norm_devname(base)
             out = None
+            outs = []
             for i in range(self.pa.get_device_count()):
                 d = self.pa.get_device_info_by_index(i)
                 nd = _norm_devname(d["name"])
                 if (int(d["maxOutputChannels"]) > 0 and "Loopback" not in d["name"]
                         and (nd == nb or (nb and (nb in nd or nd in nb)))):
-                    out = d
-                    break
-            if out is None:
+                    outs.append(d)
+            if not outs:
                 return
+            # 蓝牙：优先喂立体声（A2DP）那一台。喂到「免持」上会把耳机按在通话音质里，
+            # 有些驱动还会顺势把立体声端点摘掉，回环跟着一起断。
+            outs.sort(key=lambda d: 1 if _is_hfp(d["name"]) else 0)
+            out = outs[0]
             st = None
             keep_ch = 2
             o_native = int(out.get("maxOutputChannels") or 0)
@@ -619,7 +726,16 @@ class AutoCapture:
 
     def _open(self, want, errs=None):
         errs = errs if errs is not None else []
-        for cand in (want, self._saved()):
+        cands = [want, self._saved()]
+        if not any(cands):
+            # 什么都没指定时必须跟着「系统默认输出」走。
+            # 旧版这里直接返回 False，交给 _open_any 按设备枚举顺序去挑，
+            # 于是默认输出是蓝牙耳机、而枚举里排在前面的板载扬声器先能开时，
+            # 程序就去听扬声器了 —— 用户看到的就是「蓝牙耳机根本没反应」。
+            dflt = self._default_loopback_name()
+            if dflt:
+                cands.append(dflt)
+        for cand in cands:
             if not cand:
                 continue
             try:
@@ -632,6 +748,22 @@ class AutoCapture:
                 print("设备「%s」用不了：%s" % (cand, msg), flush=True)
                 continue
         return False
+
+    @staticmethod
+    def _default_loopback_name():
+        """单独开一份 PyAudio 只问一句：系统默认输出对应的回环叫什么。"""
+        try:
+            import pyaudiowpatch as pyaudio
+            pa = pyaudio.PyAudio()
+            try:
+                return pa.get_default_wasapi_loopback()["name"]
+            finally:
+                try:
+                    pa.terminate()
+                except Exception:
+                    pass
+        except Exception:
+            return None
 
     def _open_any(self, errs=None):
         """兜底：把回环设备从头到尾试一遍，能开哪台用哪台。
@@ -652,6 +784,10 @@ class AutoCapture:
             errs.append(("枚举设备", str(e)))
             devs = []
         try:
+            dflt = pa.get_default_wasapi_loopback()["index"]
+        except Exception:
+            dflt = None
+        try:
             pa.terminate()
         except Exception:
             pass
@@ -660,6 +796,10 @@ class AutoCapture:
 
         def rank(d):
             n = (d.get("name") or "").lower()
+            if dflt is not None and d.get("index") == dflt:
+                return -1          # 系统默认输出永远排第一
+            if _is_hfp(n):
+                return 2          # 蓝牙「免持」端点：16k 单声道、最容易断，放最后试
             return 1 if any(v in n for v in virt) else 0
 
         for d in sorted(devs, key=rank):
@@ -772,7 +912,8 @@ def pick_device_gui():
     root.geometry("680x430")
     root.configure(bg="#0e1411")
     root.attributes("-topmost", True)
-    tk.Label(root, text="游戏声音在哪个设备播，就听哪个。选完会记住，下次不用再选。",
+    tk.Label(root, text="游戏声音在哪个设备播，就听哪个。选完会记住，下次不用再选。\n"
+                        "蓝牙耳机选「… Stereo / 立体声」那条，别选「免持 / Hands-Free」。",
              bg="#0e1411", fg="#e9e4d6", font=("Microsoft YaHei", 10), anchor="w",
              wraplength=650, justify="left").pack(fill="x", padx=14, pady=(12, 8))
     lb = tk.Listbox(root, font=("Microsoft YaHei", 9), bg="#141b17", fg="#cfe0d2",
@@ -782,7 +923,9 @@ def pick_device_gui():
     for i, d in enumerate(devs):
         mark = "   ← 系统默认" if d["index"] == dflt else ""
         tail = "   ← 现在记住的" if saved and saved == d["name"] else ""
-        lb.insert("end", "%s%s%s   (%d Hz)" % (d["name"], mark, tail, d["defaultSampleRate"]))
+        tag = "  [蓝牙·免持：音质差]" if _is_hfp(d["name"]) else (
+            "  [蓝牙]" if _is_bt(d["name"]) else "")
+        lb.insert("end", "%s%s%s   (%d Hz)%s" % (d["name"], mark, tail, d["defaultSampleRate"], tag))
         if saved and saved == d["name"]:
             lb.selection_set(i)
 
@@ -792,8 +935,21 @@ def pick_device_gui():
         sel = lb.curselection()
         if not sel:
             return
-        res["name"] = devs[sel[0]]["name"]
+        d = devs[sel[0]]
+        res["name"] = d["name"]
         res["ok"] = True
+        if _is_hfp(d["name"]):
+            try:
+                from tkinter import messagebox
+                messagebox.showwarning(
+                    "这是蓝牙「免持」端点",
+                    "你选的是：\n%s\n\n"
+                    "免持（Hands-Free）只有 16k 单声道，游戏声会发闷，而且开着麦克风时\n"
+                    "系统最容易把这条通路的回环掐断（表现就是一直「等待拾取音」）。\n\n"
+                    "建议改选同一只耳机的「… Stereo / 立体声」那一条。" % d["name"],
+                    parent=root)
+            except Exception:
+                print("提醒：这是蓝牙免持端点，音质差、容易断，建议改选 Stereo 那条。", flush=True)
         root.destroy()
 
     def follow_default():
@@ -1309,8 +1465,13 @@ def listen(refs, overlay=None, seconds=None, cap=None):
                         overlay.set_tip("")
             elif overlay and not no_sound_hint and now_t - last_real > 25.0:
                 no_sound_hint = True
-                overlay.set_tip("已经 25 秒没听到任何声音：确认游戏是从下面这台设备出声的；"
-                                "不对就点右上「设备」换一台。")
+                tip = ("已经 25 秒没听到任何声音：确认游戏是从下面这台设备出声的；"
+                       "不对就点右上「设备」换一台。")
+                if _is_bt(dev_name):
+                    tip = ("已经 25 秒没听到声音。蓝牙耳机同一时间只能「放声音」或「用麦克风」："
+                           "先把游戏语音 / 微信 / YY 的麦克风关掉，或者把输入设备换成别的麦克风，"
+                           "再拖一次；还不行就把系统输出选成「… Stereo / 立体声」那条。")
+                overlay.set_tip(tip)
             res = match(refs, win)
             if os.environ.get("ZD_DEBUG"):
                 lag = (time.time() - getattr(cap, "t_start", now_t)) - now_c / rate
@@ -1527,6 +1688,41 @@ def write_diag():
             except Exception as e:
                 a("取不到系统默认回环：%r" % (e,))
             a("")
+            a("—— 蓝牙端点（连了蓝牙耳机才有内容）——")
+            bt_all, bt_loop = [], []
+            try:
+                for i in range(pa.get_device_count()):
+                    d = pa.get_device_info_by_index(i)
+                    if _is_bt(d["name"]):
+                        bt_all.append("  [%d] %s  in=%d out=%d  %d Hz%s" % (
+                            i, d["name"],
+                            int(d.get("maxInputChannels") or 0),
+                            int(d.get("maxOutputChannels") or 0),
+                            int(d.get("defaultSampleRate") or 0),
+                            "  ← 免持（HFP，16k 单声道）" if _is_hfp(d["name"]) else ""))
+                bt_loop = ["  [%d] %s" % (d["index"], d["name"])
+                           for d in pa.get_loopback_device_info_generator()
+                           if _is_bt(d["name"])]
+            except Exception as e:
+                a("列蓝牙端点出错：%r" % (e,))
+            if not bt_all:
+                a("  （没看到蓝牙音频端点：耳机没连，或这台机器没蓝牙）")
+            else:
+                a("蓝牙端点 %d 台：" % len(bt_all))
+                out.extend(bt_all)
+                a("其中带 [Loopback] 的 %d 台%s" % (
+                    len(bt_loop), "" if bt_loop else "（没有：这版蓝牙驱动不给回环，只能听另一台输出设备）"))
+                out.extend(bt_loop)
+                try:
+                    if _is_hfp(pa.get_default_wasapi_loopback()["name"]):
+                        a("系统默认是蓝牙免持端点：音质只有 16k，且开麦时回环容易被掐断。")
+                except Exception:
+                    pass
+            a("提示：蓝牙耳机同一时间只有一条通路 —— 放声音（A2DP 立体声）或 用麦克风（免持）。")
+            a("      只要有程序在用这只耳机的麦克风（游戏语音/微信/YY/Discord），")
+            a("      系统就会把耳机切到免持，立体声那条的回环会收不到数据。")
+            a("      要用蓝牙听声，请把「输入设备」设成别的麦克风，或先关掉游戏语音。")
+            a("")
             a("—— 开流测试（只试一下马上关，不占用设备）——")
             try:                     # 用独立的 PyAudio，别动正在跑的实例
                 probe = pyaudio.PyAudio()
@@ -1688,8 +1884,10 @@ def main():
         pa = pyaudio.PyAudio()
         try:
             for d in pa.get_loopback_device_info_generator():
-                print("%3d  %s  %d Hz  %d ch" % (d["index"], d["name"], d["defaultSampleRate"],
-                                                 d["maxInputChannels"]))
+                print("%3d  %s  %d Hz  %d ch%s" % (
+                    d["index"], d["name"], d["defaultSampleRate"], d["maxInputChannels"],
+                    "  [蓝牙·免持]" if _is_hfp(d["name"]) else (
+                        "  [蓝牙]" if _is_bt(d["name"]) else "")))
         finally:
             pa.terminate()
         return
@@ -1750,6 +1948,12 @@ def main():
     cap0 = Capture(DEVICE) if DEVICE else AutoCapture()      # 主线程开流
     _mark("采集流就绪")
     ov.set_dev(cap0.dev["name"])
+    if _is_hfp(cap0.dev["name"]):
+        ov.set_tip("现在听的是蓝牙「免持」端点（16k 单声道）：声音会发闷，开麦时还容易被系统掐断。"
+                   "把输出换成同一只耳机的「… Stereo / 立体声」那条就正常了。")
+    elif _is_bt(cap0.dev["name"]):
+        ov.set_tip("蓝牙设备已接上。如果一直没反应：检查有没有程序在用这只耳机的麦克风"
+                   "（那会把耳机切到免持，回环就收不到声音）。")
     if getattr(cap0, "fallback_from", None):
         ov.set_tip("提醒：%s 打不开，已自动改用 %s（想换回来点右上角「设备」）" % (
             cap0.fallback_from, cap0.dev["name"]))
@@ -1836,7 +2040,9 @@ if __name__ == "__main__":
     except DeviceOpenError as e:
         msg = ("这台电脑上没有能打开的回环录制设备。\n\n"
                "常见原因：默认输出接的是蓝牙耳机，或 FxSound / YY AI 这类虚拟声卡；"
-               "也可能扬声器在声音设置里被禁用、或被别的程序独占。\n\n")
+               "也可能扬声器在声音设置里被禁用、或被别的程序独占。\n\n"
+               "用蓝牙耳机的话：把输出切成「… Stereo / 立体声」那条（别用「免持」），"
+               "并让别的程序不要占用这只耳机的麦克风。\n\n")
         if getattr(e, "detail", ""):
             msg += "细节：" + str(e.detail)[:300] + "\n\n"
         msg += ("怎么办：右键任务栏音量 → 声音设置，把输出改成真实的扬声器"
