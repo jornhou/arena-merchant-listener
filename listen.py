@@ -31,7 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # 这一版不再每次启动把整个程序解压到 %TEMP%，杀软误报和"首次十几秒没窗口"都没了。
 
 APP_NAME = "战地行商 · 听声辨物"
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.10"
 APP_ID = "arena-merchant-listener"
 
 
@@ -56,6 +56,7 @@ NFFT = 32768
 WIN_SEC = 1.45      # 每次事件取多长的窗口
 PREROLL = 0.06      # 提前一点，避免切掉起音
 DEVICE = None       # --device 指定的设备名片段
+SOURCE = "auto"     # 采集来源：auto（默认，先试只抓游戏）/ process / device
 SELFTEST_LOG = None # 自检时记录识别序列
 READY = threading.Event()   # 采集流就绪
 DEVICE_CHANGED = threading.Event()  # 小窗里换过设备，让监听线程自动重连
@@ -310,6 +311,127 @@ HFP_HINTS = ("hands-free", "handsfree", "ag audio", "免持", "免手持", "head
 BT_HINTS = ("蓝牙", "bluetooth", "airpods", "buds", "freebuds", "soundcore", "edifier",
             "漫步者", "jbl", "bose", "beats", "wh-1000", "wf-1000", "galaxy",
             "stereo", "立体声", " bt", "bt)")
+
+# 游戏进程名里可能出现的字样：用来"猜"哪一个是《暗区突围：无限》。
+# 猜错也没关系，用户可以双击 选游戏进程.bat 指定一次，之后按名字记着走。
+PROC_HINTS = ("arenabreakout", "arena breakout", "arenabreakoutinfinite",
+              "ab-infinite", "abinfinite", "ab infinite", "暗区突围",
+              "abgame", "abgameclient", "abclient")
+
+# 这些进程名一眼就不是游戏，自动识别时跳过
+PROC_SKIP = ("python", "pythonw", "explorer", "svchost", "chrome", "msedge", "firefox",
+             "discord", "wechat", "weixin", "qq", "yy", "kook", "steam", "steamwebhelper",
+             "battle.net", "epicgameslauncher", "launcher", "obs64", "vmware", "code")
+
+
+def _pid_alive(pid):
+    """进程还活着吗（只看得到就不算，要真的还在跑）。"""
+    import ctypes
+    try:
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong(0)
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            return bool(ok) and code.value == 259      # STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def _iter_procs(with_title=True):
+    """枚举进程：[(pid, exe 名, 窗口标题)]，只保留看得见窗口的（游戏一定有窗口）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260)]
+
+    titles = {}
+    if with_title:
+        try:
+            k32 = ctypes.windll.kernel32
+            u32 = ctypes.windll.user32
+            buf = ctypes.create_unicode_buffer(512)
+            pids = []
+
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def _cb(hwnd, _lp):
+                if not u32.IsWindowVisible(hwnd):
+                    return True
+                n = u32.GetWindowTextW(hwnd, buf, 512)
+                if n:
+                    p = wintypes.DWORD()
+                    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+                    titles.setdefault(int(p.value), buf.value)
+                return True
+            u32.EnumWindows(_cb, 0)
+        except Exception:
+            titles = {}
+
+    out = []
+    try:
+        snap = ctypes.windll.kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if snap == -1:
+            return out
+        try:
+            e = PROCESSENTRY32W()
+            e.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = ctypes.windll.kernel32.Process32FirstW(snap, ctypes.byref(e))
+            while ok:
+                pid = int(e.th32ProcessID)
+                name = (e.szExeFile or "").strip()
+                if name and pid:
+                    out.append((pid, name, titles.get(pid, "")))
+                ok = ctypes.windll.kernel32.Process32NextW(snap, ctypes.byref(e))
+        finally:
+            ctypes.windll.kernel32.CloseHandle(snap)
+    except Exception:
+        return out
+    return out
+
+
+def find_pid_by_exe(exe):
+    """按 exe 名找 pid（不分大小写、允许只写一部分）。"""
+    want = (exe or "").strip().lower()
+    if not want:
+        return None
+    want_base = want[:-4] if want.endswith(".exe") else want
+    best = None
+    for pid, name, _t in _iter_procs():
+        n = name.lower()
+        if n == want or n == (want_base + ".exe") or want_base == (n[:-4] if n.endswith(".exe") else n):
+            return pid
+        if want_base and want_base in n and best is None:
+            best = pid
+    return best
+
+
+def guess_game_exe():
+    """猜哪个进程是游戏：先按名字对，命中就返回 exe 名。
+
+    只在"用户没指定过"时用；猜不到就返回 None，老老实实听整机。
+    """
+    cands = []
+    for pid, name, title in _iter_procs():
+        low = name.lower()
+        if any(s in low for s in PROC_SKIP):
+            continue
+        hit = any(k in low for k in PROC_HINTS) or any(k in (title or "") for k in ("暗区突围",))
+        if hit:
+            cands.append((0 if title else 1, name))
+    if not cands:
+        return None
+    cands.sort()
+    return cands[0][1]
 
 
 def _is_hfp(name):
@@ -693,25 +815,230 @@ class Capture:
                 pass
 
 
-class AutoCapture:
-    """采集入口：优先用上次记住的设备，其次系统默认输出。
+class ProcCapture:
+    """只抓某一个程序（和它拉起的子进程）的声音。
 
-    本机有多个输出设备（Realtek / XIBERIA / G24H1 / FxSound / YY AI），
-    游戏走哪个不确定，所以用 选设备.bat 指定一次，之后就记住了。
+    用的是 Windows 自带的"进程级回环"（WASAPI Process Loopback），
+    它根本不去碰整台设备的混音，所以微信 / YY / Discord 的语音、
+    系统提示音、浏览器里的歌都不会进来——这是设备回环做不到的。
+
+    对外接口故意和 Capture 长得一样（dev / counter / pick / window / close），
+    这样 listen() 不用改就能直接跑。
+    """
+
+    def __init__(self, pid, exe):
+        self.pid = int(pid)
+        self.exe = exe
+        self.dev = {"name": "只抓：%s" % exe, "index": -1}
+        self.dev_name = self.dev["name"]
+        self.rate = SR
+        self.work_rate = SR
+        self.buf = np.zeros(0, dtype=np.float32)
+        self.counter = 0
+        self.bt = False            # 进程级采集不看设备，蓝牙那套限制一概不适用
+        self.hfp = False
+        self.t_start = time.time()
+        self.noise = 0.004
+        self.last_t = time.time()
+        self.silent_since = time.time()
+        self.alive = True
+        self.idle_ok = True        # 游戏不出声时没数据是正常的，上层别当设备掉线
+        self._n = None
+        self._open(self.pid)
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    # --- 开流 -----------------------------------------------------------
+    def _open(self, pid):
+        try:
+            from pyloop import _native
+        except Exception as e:
+            raise RuntimeError("缺少进程级采集组件（pyloop）：%s" % (e,))
+        n = _native.ProcessLoopback(int(pid))
+        # 关键：这个原生模块在系统不支持时会"悄悄退回整机捕获"，
+        # 必须问一句，否则我们以为只抓了游戏，其实连语音一起抓了。
+        if not n.is_process_specific():
+            err = ""
+            try:
+                err = n.get_last_error() or ""
+            except Exception:
+                pass
+            raise RuntimeError("这台系统不支持只抓单个程序（需要 Win10 2004 / build 20348 以上）%s"
+                               % (("：" + err) if err else ""))
+        n.start()
+        self._n = n
+        self.pid = int(pid)
+        return n
+
+    # --- 内部 -----------------------------------------------------------
+    def _append(self, a):
+        if a is None or len(a) == 0:
+            return
+        self.buf = np.concatenate((self.buf, a))[-int(self.work_rate * 3.2):]
+        self.counter += len(a)
+        if float(np.sqrt(np.mean(np.square(a)))) > 1e-3:
+            self.silent_since = None
+        elif self.silent_since is None:
+            self.silent_since = time.time()
+
+    def _pump(self):
+        """后台连续读。
+
+        注意：目标没出声时这里**不补静音**。试过补，结果 WASAPI 把静音期的包
+        攒起来一次性吐出来，补的静音就插进了真实声音中间，波形被拉长错位，
+        01 号直接认不出来。所以宁可让 buffer 停着——进程模式本来就只有游戏
+        出声时才有声音，`idle_ok` 会让上层别把"没数据"当成设备掉线。
+        """
+        tick = 0
+        while getattr(self, "alive", False):
+            data = None
+            try:
+                if self._n is not None:
+                    data = self._n.read()
+            except Exception:
+                data = None
+            if data:
+                a = np.frombuffer(data, dtype=np.float32)
+                if len(a) % 2:
+                    a = a[:-1]
+                if len(a):
+                    a = a.reshape(-1, 2).mean(axis=1)
+                    self._append(a)
+                    tick = 0
+                    continue
+            tick += 1
+            if tick % 200 == 0 and not _pid_alive(self.pid):
+                print("（%s 好像关掉了，等它重新开起来…）" % self.exe, flush=True)
+                if not self._respawn():
+                    return
+            time.sleep(0.005)
+
+    def _respawn(self):
+        """游戏退出后重开：按 exe 名重新找回新 pid，无缝接上。"""
+        while getattr(self, "alive", False):
+            pid = find_pid_by_exe(self.exe)
+            if pid and _pid_alive(pid):
+                try:
+                    old = self._n
+                    self._n = None
+                    try:
+                        if old is not None:
+                            old.stop()
+                    except Exception:
+                        pass
+                    self._open(pid)
+                    print("（重新接上 %s，pid %d）" % (self.exe, pid), flush=True)
+                    return True
+                except Exception as e:
+                    print("（重接失败：%s）" % (e,), flush=True)
+            time.sleep(1.0)
+        return False
+
+    def _to_work(self, a):
+        return a
+
+    # --- 对外 -----------------------------------------------------------
+    def read(self, frames):
+        return None
+
+    def pick(self, scan, floor=0.0008):
+        if len(self.buf) < scan:
+            return None
+        return self.buf[-scan:], self.counter - scan, self.counter, self.dev["name"]
+
+    def window(self, onset_counter, sec):
+        start = max(0, onset_counter - self.counter + len(self.buf))
+        n = int(self.work_rate * sec)
+        return self.buf[start:start + n]
+
+    def close(self):
+        self.alive = False
+        try:
+            time.sleep(0.2)
+        except Exception:
+            pass
+        n = self._n
+        self._n = None
+        try:
+            if n is not None:
+                n.stop()
+        except Exception:
+            pass
+
+
+class AutoCapture:
+    """采集入口，两种模式：
+
+    process —— 只抓指定的那个游戏进程（首选）。语音、提示音、浏览器都进不来。
+    device  —— 抓整台输出设备的混音（v1.0.9 的老行为），系统太旧时用它兜底。
+
+    顺序：记住的进程 → 按名字猜一次 → 记住的设备 → 系统默认输出 → 挨个设备试。
     """
 
     SAVE = "记住的设备.txt"
+    SAVE_PROC = "记住的进程.txt"
     passive = False
 
-    def __init__(self, device_name=None):
+    def __init__(self, device_name=None, source=None):
         self.cap = None
         self.errs = []
+        self.mode = "device"
         self.fallback_from = None      # 兜底成功时记下"本来想用但打不开"的那台
+        self.proc_wait = None          # 记住了进程但游戏没开时，留个名字给界面提示
+        self.proc_fail = ""            # 想只抓游戏但没抓成的原因
+        src = (source or SOURCE or "auto").lower()
+        if src in ("auto", "process"):
+            if self._open_proc(src):
+                return
         if not self._open(device_name, self.errs) and not self._open_any(self.errs):
             detail = "；".join("%s：%s" % (n, e) for n, e in self.errs[:3]) or "没有任何设备能开流"
             raise DeviceOpenError("回环录制设备", detail)
         print("监听设备：%s（采集 %d Hz → 比对 %d Hz）" % (self.cap.dev["name"], self.cap.rate, self.cap.work_rate), flush=True)
 
+    # --- 进程模式 -------------------------------------------------------
+    def _saved_proc(self):
+        for p in (os.path.join(state_dir(), self.SAVE_PROC), os.path.join(HERE, self.SAVE_PROC)):
+            try:
+                if os.path.exists(p):
+                    v = open(p, encoding="utf-8").read().strip()
+                    if v:
+                        return v
+            except Exception:
+                pass
+        return None
+
+    def _open_proc(self, src):
+        """试着只抓游戏。成功返回 True，不成功返回 False（调用方继续试设备）。
+
+        只在"用户指定过"或"明确要求 process 模式"时才用进程级采集。
+        不敢自动猜：实测这台机器上有个 UAGame.exe（启动器），光看名字/窗口标题
+        很容易猜错，猜错的后果是**完全听不到声音**——那比语音干扰还糟。
+        """
+        name = self._saved_proc()
+        if not name and src == "process":
+            name = guess_game_exe()
+            if name:
+                print("按名字猜到的游戏进程：%s" % name, flush=True)
+            else:
+                name = pick_process_gui()
+        if not name:
+            return False
+        pid = find_pid_by_exe(name)
+        if not pid:
+            self.proc_wait = name
+            print("记住了「%s」，但它现在没在运行，先按整机混音听；"
+                  "游戏一开起来会自动切回去。" % name, flush=True)
+            return False
+        try:
+            self.cap = ProcCapture(pid, name)
+            self.mode = "process"
+            print("只抓这个程序的声音：%s（pid %d，%d Hz）" % (name, pid, self.cap.rate), flush=True)
+            return True
+        except Exception as e:
+            print("「只抓单个程序」用不了，改用整机混音：%s" % (e,), flush=True)
+            self.proc_fail = str(e)
+            return False
+
+    # --- 设备模式 -------------------------------------------------------
     def _saved(self):
         # 免安装版的 HERE 是临时解压目录，写入会被清掉，所以状态统一放 %LOCALAPPDATA%
         for p in (os.path.join(state_dir(), self.SAVE), os.path.join(HERE, self.SAVE)):
@@ -993,10 +1320,165 @@ def pick_device_gui():
     return 0
 
 
+def _probe_proc(pid):
+    """试着开一下进程级采集：能用返回 ""，不能用返回原因。"""
+    try:
+        from pyloop import _native
+    except Exception as e:
+        return "缺少进程级采集组件（pyloop）：%s" % (e,)
+    try:
+        n = _native.ProcessLoopback(int(pid))
+    except Exception as e:
+        return "%s" % (e,)
+    try:
+        if not n.is_process_specific():
+            return "这台系统不支持只抓单个程序（需要 Win10 2004 / build 20348 以上）"
+        return ""
+    finally:
+        try:
+            n.stop()
+        except Exception:
+            pass
+
+
+def pick_process_gui():
+    """弹窗选游戏进程并记住：之后只抓它，打语音、开网页都不会干扰。"""
+    import tkinter as tk
+
+    rows = []
+    for pid, name, title in _iter_procs():
+        low = name.lower()
+        if any(low.startswith(s) for s in PROC_SKIP):
+            continue
+        rows.append((pid, name, title))
+    rows.sort(key=lambda x: (0 if x[2] else 1, x[1].lower()))
+
+    if not rows:
+        print("一个进程都没枚举到。", flush=True)
+        show_error("没看到任何有窗口的程序。\n\n先把游戏开起来，再来选一次。")
+        return 1
+
+    sp = os.path.join(state_dir(), AutoCapture.SAVE_PROC)
+    saved = None
+    try:
+        if os.path.exists(sp):
+            saved = open(sp, encoding="utf-8").read().strip() or None
+    except Exception:
+        pass
+
+    root = tk.Tk()
+    root.title("战地行商 · 只抓游戏的声音")
+    root.geometry("780x500")
+    root.configure(bg="#0e1411")
+    root.attributes("-topmost", True)
+    tk.Label(root, text="选中《暗区突围：无限》那个进程，之后本程序只抓它的声音。\n"
+                        "微信 / YY / Discord 的语音、系统提示音都不会再干扰识别。\n"
+                        "先把游戏开起来再来选——列表里带窗口标题的就是。",
+             bg="#0e1411", fg="#e9e4d6", font=("Microsoft YaHei", 10), anchor="w",
+             wraplength=740, justify="left").pack(fill="x", padx=14, pady=(12, 6))
+
+    fbar = tk.Frame(root, bg="#0e1411")
+    fbar.pack(fill="x", padx=14)
+    tk.Label(fbar, text="过滤", bg="#0e1411", fg="#8d968f",
+             font=("Microsoft YaHei", 9)).pack(side="left")
+    kw = tk.StringVar()
+    ent = tk.Entry(fbar, textvariable=kw, bg="#141b17", fg="#cfe0d2",
+                   insertbackground="#cfe0d2", bd=0, font=("Microsoft YaHei", 9))
+    ent.pack(side="left", fill="x", expand=True, padx=8, ipady=3)
+
+    lb = tk.Listbox(root, font=("Microsoft YaHei", 9), bg="#141b17", fg="#cfe0d2",
+                    selectbackground="#c9a24a", selectforeground="#0e1411",
+                    bd=0, highlightthickness=0, activestyle="none")
+    lb.pack(fill="both", expand=True, padx=14, pady=6)
+
+    shown = []
+
+    def fill(*_a):
+        k = kw.get().strip().lower()
+        lb.delete(0, "end")
+        shown.clear()
+        for pid, name, title in rows:
+            if k and k not in name.lower() and k not in (title or "").lower():
+                continue
+            shown.append((pid, name, title))
+            hit = saved and saved.lower() in name.lower()
+            lb.insert("end", "%-30s pid %-7d %s%s" % (
+                name, pid, title or "（无窗口标题）", "   ← 现在记住的" if hit else ""))
+            if hit:
+                lb.selection_set("end")
+
+    try:
+        kw.trace_add("write", fill)
+    except Exception:
+        ent.bind("<KeyRelease>", fill)
+    fill()
+
+    res = {"ok": False, "exe": None}
+
+    def remember():
+        sel = lb.curselection()
+        if not sel:
+            return
+        pid, name, _t = shown[sel[0]]
+        bad = _probe_proc(pid)
+        if bad:
+            try:
+                from tkinter import messagebox
+                messagebox.showerror(
+                    "这台机器抓不了单个程序",
+                    "%s\n\n可以先用「听整机」顶着（语音会干扰）；"
+                    "要彻底不打扰得 Win10 2004 / Win11。" % bad, parent=root)
+            except Exception:
+                print("抓不了单个程序：%s" % bad, flush=True)
+            return
+        res["exe"] = name
+        res["ok"] = True
+        root.destroy()
+
+    def use_mix():
+        res["ok"] = True
+        res["exe"] = None
+        root.destroy()
+
+    bar = tk.Frame(root, bg="#0e1411")
+    bar.pack(fill="x", padx=14, pady=(6, 14))
+    tk.Button(bar, text="就抓这个", command=remember, bg="#c9a24a", fg="#0e1411",
+              bd=0, font=("Microsoft YaHei", 9), padx=14, pady=4,
+              cursor="hand2").pack(side="left")
+    tk.Button(bar, text="不用了，听整机", command=use_mix, bg="#1a231d", fg="#8d968f",
+              bd=0, font=("Microsoft YaHei", 9), padx=14, pady=4,
+              cursor="hand2").pack(side="left", padx=8)
+    tk.Button(bar, text="取消", command=root.destroy, bg="#1a231d", fg="#8d968f",
+              bd=0, font=("Microsoft YaHei", 9), padx=14, pady=4,
+              cursor="hand2").pack(side="left")
+    lb.bind("<Double-Button-1>", lambda e: remember())
+    ent.focus_set()
+    root.mainloop()
+
+    if not res["ok"]:
+        print("已取消，没有改动。", flush=True)
+        return 0
+    try:
+        dp = os.path.join(state_dir(), AutoCapture.SAVE)
+        if res["exe"]:
+            with open(sp, "w", encoding="utf-8") as f:
+                f.write(res["exe"])
+            if os.path.exists(dp):
+                os.remove(dp)      # 进程优先，旧的设备记忆清掉免得打架
+            print("已记住：只抓 %s（下次启动直接用它）" % res["exe"], flush=True)
+        else:
+            if os.path.exists(sp):
+                os.remove(sp)
+            print("已改回：听整机混音（语音会进来）", flush=True)
+    except Exception as e:
+        print("保存失败：%s" % e, flush=True)
+        return 1
+    return 0
+
+
 # ---------------------------------------------------------------- 界面
 UI_CFG = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
                       "战地行商听声辨物", "ui.json")
-
 
 def load_shape_filter():
     """上次点的格型（宽,高）；没选过就是 None＝全部。"""
@@ -1372,7 +1854,7 @@ TICK = 0.16         # 比对间隔；--light 时放宽到 0.24。太短会让采
 def listen(refs, overlay=None, seconds=None, cap=None):
     # 音频流必须在主线程里开，放到子线程里开会听不到别的程序（比如游戏）放出来的声音
     if cap is None:
-        cap = Capture(DEVICE) if DEVICE else AutoCapture()
+        cap = AutoCapture(DEVICE)
     rate = int(getattr(cap, "work_rate", None) or getattr(cap, "rate", SR) or SR)
     if overlay:
         overlay.set_dev(cap.dev["name"])
@@ -1386,7 +1868,8 @@ def listen(refs, overlay=None, seconds=None, cap=None):
     last_progress = time.time()
     last_devchk = time.time()
     try:
-        follow_default = not cap._saved()
+        # 进程模式下没有"设备"可跟，也就不能因为系统默认输出变了就重连
+        follow_default = (getattr(cap, "mode", "device") != "process") and not cap._saved()
     except Exception:
         follow_default = True
     force_at = float(os.environ.get("ZD_RECONNECT_AFTER", "0") or 0)
@@ -1426,13 +1909,24 @@ def listen(refs, overlay=None, seconds=None, cap=None):
             cur_cnt = cap.counter
             if cur_cnt != last_cnt:
                 last_cnt, last_progress = cur_cnt, now_t
-            elif now_t - last_progress > 3.0:
+            elif now_t - last_progress > 3.0 and not getattr(cap, "idle_ok", False):
                 print("音频设备停了（3 秒没读到新数据），自动重连…", flush=True)
                 cap = reconnect(cap, overlay)
                 last_cnt, last_progress, due = cap.counter, time.time(), 0.0
                 last_peak.clear()      # 新对象计数从 0 重来，旧的去重记录必须丢掉
                 last_weak.clear()
                 continue
+            # 记住了"只抓某个游戏"，但启动时它还没开：现在听整机，等它出现再切回去
+            wait_exe = getattr(cap, "proc_wait", None)
+            if wait_exe and now_t - last_devchk > 5.0:
+                last_devchk = now_t
+                if find_pid_by_exe(wait_exe):
+                    print("游戏起来了，切回「只抓 %s」…" % wait_exe, flush=True)
+                    cap = reconnect(cap, overlay)
+                    last_cnt, last_progress, due = cap.counter, time.time(), 0.0
+                    last_peak.clear()
+                    last_weak.clear()
+                    continue
             if follow_default and now_t - last_devchk > 5.0:
                 last_devchk = now_t
                 dflt = None
@@ -1626,6 +2120,41 @@ def saved_device():
     return None
 
 
+def saved_proc():
+    p = os.path.join(state_dir(), AutoCapture.SAVE_PROC)
+    try:
+        if os.path.exists(p):
+            return open(p, encoding="utf-8").read().strip() or None
+    except Exception:
+        pass
+    return None
+
+
+def _diag_proc():
+    """诊断用：这台机器到底能不能"只抓单个程序"。"""
+    try:
+        from pyloop import _native
+    except Exception as e:
+        return False, "缺少采集组件（pyloop）：%r" % (e,)
+    try:
+        n = _native.ProcessLoopback(os.getpid())
+    except Exception as e:
+        return False, "%s" % (e,)
+    try:
+        ok = bool(n.is_process_specific())
+        err = ""
+        try:
+            err = n.get_last_error() or ""
+        except Exception:
+            pass
+        return ok, err
+    finally:
+        try:
+            n.stop()
+        except Exception:
+            pass
+
+
 def write_diag():
     """把排障要看的东西一次性写成一个 txt，让报"不能用"的人只回传这一个文件。"""
     out = []
@@ -1771,6 +2300,16 @@ def write_diag():
     a("")
     a("记住的设备：" + (saved_device() or "（跟随系统默认）"))
     a("")
+    a("—— 只抓游戏（进程级采集）——")
+    okp, whyp = _diag_proc()
+    a("这台系统支持吗：" + ("支持" if okp else "不支持") + (("（%s）" % whyp) if whyp else ""))
+    a("记住的进程：" + (saved_proc() or "（没指定）"))
+    g = guess_game_exe()
+    a("自动识别：" + (g or "没认出来"))
+    if g:
+        pid = find_pid_by_exe(g)
+        a("现在找到：" + (("pid %d" % pid) if pid else "进程没在运行"))
+    a("")
     a("—— 资源完整性 ——")
     for sub, want in (("snd", 17), ("snd_boost", 17)):
         d = os.path.join(HERE, sub)
@@ -1821,9 +2360,15 @@ def write_diag():
 
 
 def main():
-    global DEVICE, FLOOR, VERBOSE, TICK
+    global DEVICE, FLOOR, VERBOSE, TICK, SOURCE
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default=None, help="回环设备名片段，如 耳机 / XIBERIA")
+    ap.add_argument("--source", default="auto", choices=["auto", "process", "device"],
+                    help="声音从哪来：auto 先试着只抓游戏（默认）/ process 只抓游戏 / device 整机混音")
+    ap.add_argument("--select-process", action="store_true", dest="select_process",
+                    help="弹窗选游戏进程并记住，之后只抓它（打语音不会被干扰）")
+    ap.add_argument("--list-procs", action="store_true", dest="list_procs",
+                    help="列出能看到的进程（找游戏叫什么名字用）")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--selftest-all", action="store_true", dest="selftest_all",
@@ -1844,6 +2389,7 @@ def main():
                     help="把设备与日志信息写成 诊断.txt（反馈问题时发这个文件）")
     args = ap.parse_args()
     DEVICE = args.device
+    SOURCE = args.source
     VERBOSE = args.verbose
     if args.light:
         TICK = 0.24
@@ -1853,6 +2399,17 @@ def main():
 
     if args.select_device:
         return pick_device_gui()
+
+    if args.select_process:
+        return pick_process_gui()
+
+    if args.list_procs:
+        rows = sorted(_iter_procs(), key=lambda x: (x[1].lower(), x[0]))
+        print("%8s  %-34s %s" % ("PID", "进程", "窗口标题"))
+        for pid, name, title in rows:
+            print("%8d  %-34s %s" % (pid, name, title))
+        print("\n共 %d 个。" % len(rows))
+        return 0
 
     if args.diag:
         p = write_diag()
@@ -1902,7 +2459,7 @@ def main():
         SELFTEST_LOG = []
         READY.clear()
         print("自检：将依次播放 %s 号原声，看是否认回同一个编号。" % picks, flush=True)
-        cap0 = Capture(DEVICE) if DEVICE else AutoCapture()      # 主线程开流
+        cap0 = AutoCapture(DEVICE)      # 主线程开流
         th = threading.Thread(target=listen, args=(refs, None, len(picks) * 2.05 + 5.0),
                               kwargs={"cap": cap0}, daemon=True)
         th.start()
@@ -1945,10 +2502,18 @@ def main():
 
     if ov is None:
         ov = Overlay(None)
-    cap0 = Capture(DEVICE) if DEVICE else AutoCapture()      # 主线程开流
+    cap0 = AutoCapture(DEVICE)      # 主线程开流
     _mark("采集流就绪")
     ov.set_dev(cap0.dev["name"])
-    if _is_hfp(cap0.dev["name"]):
+    if getattr(cap0, "mode", "device") == "process":
+        ov.set_tip("只抓这一个程序的声音：语音、系统提示音都进不来。"
+                   "想改回听整机，点右上「设备」。")
+    elif getattr(cap0, "proc_fail", ""):
+        ov.set_tip("想只抓游戏没成功（%s）…现在听整机，语音会干扰。" % str(cap0.proc_fail)[:70])
+    elif getattr(cap0, "proc_wait", None):
+        ov.set_tip("记住了只抓 %s，但它还没开；现在先听整机，游戏一开起来就自动切回去。"
+                   % cap0.proc_wait)
+    elif _is_hfp(cap0.dev["name"]):
         ov.set_tip("现在听的是蓝牙「免持」端点（16k 单声道）：声音会发闷，开麦时还容易被系统掐断。"
                    "把输出换成同一只耳机的「… Stereo / 立体声」那条就正常了。")
     elif _is_bt(cap0.dev["name"]):
