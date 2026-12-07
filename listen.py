@@ -2514,7 +2514,7 @@ def main():
     _mark("采集流就绪")
     ov.set_dev(cap0.dev["name"])
     if getattr(cap0, "mode", "device") == "process":
-        ov.set_tip("只抓《暗区突围》的声音：语音通话、系统提示音、网页声都进不来。")
+        pass        # 已经在只抓游戏，小窗只留「等待拾取音」这一句，不再多写说明
     elif getattr(cap0, "proc_fail", ""):
         ov.set_tip("想只抓游戏没成功（%s）…现在听整机，语音会干扰。" % str(cap0.proc_fail)[:70])
     elif getattr(cap0, "proc_wait", None):
