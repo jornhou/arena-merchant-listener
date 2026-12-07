@@ -312,11 +312,11 @@ BT_HINTS = ("蓝牙", "bluetooth", "airpods", "buds", "freebuds", "soundcore", "
             "漫步者", "jbl", "bose", "beats", "wh-1000", "wf-1000", "galaxy",
             "stereo", "立体声", " bt", "bt)")
 
-# 游戏进程名里可能出现的字样：用来"猜"哪一个是《暗区突围：无限》。
-# 猜错也没关系，用户可以双击 选游戏进程.bat 指定一次，之后按名字记着走。
+# 游戏进程名里可能出现的字样：默认自动认，用户不用再设置。
+# "uagame" 是 WeGame 渠道实测的容器进程名（窗口标题就叫「暗区突围：无限」）。
 PROC_HINTS = ("arenabreakout", "arena breakout", "arenabreakoutinfinite",
               "ab-infinite", "abinfinite", "ab infinite", "暗区突围",
-              "abgame", "abgameclient", "abclient")
+              "abgame", "abgameclient", "abclient", "uagame")
 
 # 这些进程名一眼就不是游戏，自动识别时跳过
 PROC_SKIP = ("python", "pythonw", "explorer", "svchost", "chrome", "msedge", "firefox",
@@ -1007,20 +1007,25 @@ class AutoCapture:
         return None
 
     def _open_proc(self, src):
-        """试着只抓游戏。成功返回 True，不成功返回 False（调用方继续试设备）。
+        """只抓《暗区突围》的声音。默认就会自动认，用户不用设置。
 
-        只在"用户指定过"或"明确要求 process 模式"时才用进程级采集。
-        不敢自动猜：实测这台机器上有个 UAGame.exe（启动器），光看名字/窗口标题
-        很容易猜错，猜错的后果是**完全听不到声音**——那比语音干扰还糟。
+        认的顺序：用户记住过的 → 自动识别（exe 名 + 窗口标题）→ 显式
+        `--source process` 时再弹窗让人挑。
+
+        认到但游戏没开（或认不到）：先按整机混音听，把名字挂到 proc_wait 上，
+        游戏一开起来上层会自动切回进程模式——这样不会出现"开了程序却没声音"。
         """
         name = self._saved_proc()
-        if not name and src == "process":
+        if not name and src in ("auto", "process"):
             name = guess_game_exe()
             if name:
-                print("按名字猜到的游戏进程：%s" % name, flush=True)
-            else:
-                name = pick_process_gui()
+                print("自动认出游戏进程：%s" % name, flush=True)
+        if not name and src == "process":
+            name = pick_process_gui()
         if not name:
+            if src in ("auto", "process"):
+                # 没认出来（游戏还没开）：挂个"自动等"的标记，游戏一起来就切过去
+                self.proc_wait = "__auto__"
             return False
         pid = find_pid_by_exe(name)
         if not pid:
@@ -1916,12 +1921,15 @@ def listen(refs, overlay=None, seconds=None, cap=None):
                 last_peak.clear()      # 新对象计数从 0 重来，旧的去重记录必须丢掉
                 last_weak.clear()
                 continue
-            # 记住了"只抓某个游戏"，但启动时它还没开：现在听整机，等它出现再切回去
+            # 默认只抓《暗区突围》：启动时游戏还没开，就先听整机，等它出现再自动切回去
             wait_exe = getattr(cap, "proc_wait", None)
             if wait_exe and now_t - last_devchk > 5.0:
                 last_devchk = now_t
-                if find_pid_by_exe(wait_exe):
-                    print("游戏起来了，切回「只抓 %s」…" % wait_exe, flush=True)
+                found = guess_game_exe() if wait_exe == "__auto__" else (
+                    wait_exe if find_pid_by_exe(wait_exe) else None)
+                if found:
+                    print("游戏起来了，切回「只抓 %s」…" % found, flush=True)
+                    cap.proc_wait = found
                     cap = reconnect(cap, overlay)
                     last_cnt, last_progress, due = cap.counter, time.time(), 0.0
                     last_peak.clear()
@@ -2459,7 +2467,7 @@ def main():
         SELFTEST_LOG = []
         READY.clear()
         print("自检：将依次播放 %s 号原声，看是否认回同一个编号。" % picks, flush=True)
-        cap0 = AutoCapture(DEVICE)      # 主线程开流
+        cap0 = AutoCapture(DEVICE, "device")      # 自检必须走整机混音：样本是自检自己播的
         th = threading.Thread(target=listen, args=(refs, None, len(picks) * 2.05 + 5.0),
                               kwargs={"cap": cap0}, daemon=True)
         th.start()
@@ -2506,13 +2514,14 @@ def main():
     _mark("采集流就绪")
     ov.set_dev(cap0.dev["name"])
     if getattr(cap0, "mode", "device") == "process":
-        ov.set_tip("只抓这一个程序的声音：语音、系统提示音都进不来。"
-                   "想改回听整机，点右上「设备」。")
+        ov.set_tip("只抓《暗区突围》的声音：语音通话、系统提示音、网页声都进不来。")
     elif getattr(cap0, "proc_fail", ""):
         ov.set_tip("想只抓游戏没成功（%s）…现在听整机，语音会干扰。" % str(cap0.proc_fail)[:70])
     elif getattr(cap0, "proc_wait", None):
-        ov.set_tip("记住了只抓 %s，但它还没开；现在先听整机，游戏一开起来就自动切回去。"
-                   % cap0.proc_wait)
+        w = cap0.proc_wait
+        ov.set_tip(("还没找到《暗区突围》的进程；现在先听整机，游戏一开起来就自动切过去。"
+                    if w == "__auto__" else
+                    "游戏还没开（%s）；现在先听整机，游戏一开起来就自动切回去。" % w))
     elif _is_hfp(cap0.dev["name"]):
         ov.set_tip("现在听的是蓝牙「免持」端点（16k 单声道）：声音会发闷，开麦时还容易被系统掐断。"
                    "把输出换成同一只耳机的「… Stereo / 立体声」那条就正常了。")
