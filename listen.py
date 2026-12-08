@@ -31,7 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # 这一版不再每次启动把整个程序解压到 %TEMP%，杀软误报和"首次十几秒没窗口"都没了。
 
 APP_NAME = "战地行商 · 听声辨物"
-APP_VERSION = "1.0.10"
+APP_VERSION = "1.0.11"
 APP_ID = "arena-merchant-listener"
 
 
@@ -2293,6 +2293,13 @@ def write_diag():
                                     res.append("%dch@%d 失败(%s)" % (c, r, msg))
                         a("  [%d] %s（原生 %dch）：%s" % (
                             d["index"], d["name"], native, " / ".join(res)))
+                        # 老版本（≤1.0.7）拿设备标称率的数据当 48k 算窗口：44.1k 的回环
+                        # 上时间轴被压 8%，波形相关永远只剩 0.3 左右，表现就是"能听到、
+                        # 认不准、低可信"。1.0.10 起统一重采样到 48k，这里标出来方便自查。
+                        if int(d.get("defaultSampleRate") or 0) != SR:
+                            a("      ↑ 这台设备是 %d Hz：程序会自动重采样到 %d Hz 再比对" % (
+                                int(d.get("defaultSampleRate") or 0), SR))
+                            a("        （1.0.10 起才修好；旧版在 44.1k 上相似度只有 0.3 上下）")
                 except Exception as e:
                     a("开流测试出错：%r" % (e,))
                 finally:
